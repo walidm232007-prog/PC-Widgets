@@ -42,6 +42,8 @@ class Event:
     location: str = ""
     all_day: bool = False
     calendar: str = ""
+    uid: str = ""            # the feed's own name for it: Due soon remembers ticks by it
+    url: str = ""            # a link the feed gives it, if any
 
     @property
     def day(self) -> dt.date:
@@ -163,13 +165,13 @@ def _expand(ev: Event, rrule: str, exdates: set, horizon: dt.datetime) -> List[E
                 if inst.date() in exdates:
                     continue
                 out.append(Event(inst, inst + span, ev.title, ev.location,
-                                 ev.all_day, ev.calendar))
+                                 ev.all_day, ev.calendar, ev.uid, ev.url))
                 made += 1
                 if count is not None and made >= count:
                     break
         elif emit.date() not in exdates:
             out.append(Event(emit, emit + span, ev.title, ev.location,
-                             ev.all_day, ev.calendar))
+                             ev.all_day, ev.calendar, ev.uid, ev.url))
             made += 1
 
         if freq == "DAILY":
@@ -204,7 +206,7 @@ def parse_ics(text: str, horizon_days: int = MAX_HORIZON_DAYS) -> List[Event]:
             if cur and cur.get("start") and cur.get("title"):
                 ev = Event(cur["start"], cur.get("end"), cur["title"],
                            cur.get("location", ""), cur.get("all_day", False),
-                           cur.get("calendar", ""))
+                           cur.get("calendar", ""), cur.get("uid", ""), cur.get("url", ""))
                 if cur.get("rrule"):
                     events.extend(_expand(ev, cur["rrule"], cur["exdates"], horizon))
                 else:
@@ -231,6 +233,10 @@ def parse_ics(text: str, horizon_days: int = MAX_HORIZON_DAYS) -> List[Event]:
             cur["title"] = _unescape(value)
         elif name == "LOCATION":
             cur["location"] = _unescape(value)
+        elif name == "UID":
+            cur["uid"] = value.strip()
+        elif name == "URL":
+            cur["url"] = value.strip()        # a URI, not text: nothing to unescape
         elif name == "RRULE":
             cur["rrule"] = value.strip().upper()
         elif name == "EXDATE":

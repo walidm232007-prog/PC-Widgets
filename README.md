@@ -261,6 +261,7 @@ at runtime with `QPainter` — there are no image assets.
 | **Now Playing** | S, M, L | album art, progress and working transport controls |
 | **Timer** | S, M, L | a timer, a stopwatch, focus sessions or a countdown to a date, one face at a time |
 | **Headlines** | S, M, L | the latest stories from news feeds you choose, with their pictures; a click opens one |
+| **Due soon** | S, M, L | what's due next from your school's calendar feed (Canvas, or any other), soonest first; tick items off |
 
 Sizes follow the phone convention — small (2×2), medium (4×2), large (4×4) —
 rather than free resizing. Fixed sizes are what make a board of mixed widgets
@@ -340,6 +341,33 @@ minutes), so another source's story goes next when it's at most three hours
 older, and never three from one source in a row while another has one
 waiting. Only text, links and picture addresses are taken from a feed, never
 its markup, and a story whose link isn't a web address is dropped.
+
+**Due soon** lists what's due next from your school's calendar feed, soonest
+first. In Canvas, open Calendar and copy the **Calendar Feed** link at the
+bottom right; then right-click the card → **Calendar feed…** and paste it. Any
+other calendar feed's link works too, `https://` or `webcal://`, one to a line.
+Keep the link private: anyone who has it can read your calendar. It's kept in
+the board's layout on your PC and used only to read the feed. The card is laid
+out after Apple's Reminders widget. At small, the count of what's left sits
+over the two soonest; at medium, it sits beside the next three, with how many
+are due today under it; at large, as many as fit sit under a heading for each
+day. Each item shows when it's due (Today, 11:59 PM; Tomorrow; Wednesday; then
+the date), in red if that's today, and its course in a colour of its own.
+Canvas names a course by its code, and some schools' codes are bare numbers,
+so right-click → **Course names…** lets you name each one, with one of its
+assignments beside its code to tell them apart. A click on an item's circle
+ticks it off. The tick stays a moment, so a second click can take it back,
+then the item goes; **Show done** brings ticked items back. The feed can't say
+what's been handed in, so ticks stay on your PC, and are forgotten a month
+after their due dates. A click anywhere else on an item opens it in your
+browser (for Canvas, the assignment's own page rather than the calendar the
+feed links to), and a drag from anywhere still moves the card. What's past due
+goes; an item due at 11:59 PM stays until the end of its day. The feed is read
+every 15 minutes on a thread of its own, two minutes after a fetch that
+failed, or straight away with **Refresh now**, and a failed fetch keeps what's
+shown. Canvas's feed also carries its calendar events (classes, office
+hours); those are the Calendar card's to show, so only assignments are
+listed. Every event of any other feed counts as something due.
 
 Right-click **Stocks → Edit symbols** for the watchlist. The same endpoint serves
 equities, indices (`^GSPC`) and crypto (`BTC-USD`), so one list can mix them.
@@ -906,6 +934,19 @@ and nothing needs an account.
   one already on the card isn't fetched again.
   BBC News sends 240 px thumbnails, soft across a large card's banner, so
   those are asked for at 480 from the same image server.
+- **Due soon** — the calendar feed links you paste, read through `net.fetch`:
+  `https://` only (`webcal://` is the same link over HTTPS; an `http://` one
+  is asked for over HTTPS), a feed read to 2 MB at most (a whole term of
+  Canvas is about 50 KB), and a request that says nothing but the app's name.
+  A real Canvas feed was read before the card was written, and so was the code
+  in Canvas that writes one (`app/models/calendar_event.rb`). Every assignment
+  is an event. One due at 11:59 PM comes as an all-day date, since Canvas
+  counts 23:59 as the end of the day, and anything else comes at its time in
+  UTC. The course is only its code, in brackets after the title. The link goes
+  to the calendar, `/calendar?include_contexts=course_1#assignment_2`, so a
+  click goes to `/courses/1/assignments/2` instead, the assignment's own page,
+  which opens a quiz or a discussion as one. Nothing is sent back: ticks and
+  course names stay in the card's settings.
 
 **Every fetch trusts Windows' root certificates and nothing else**
 (`widgets/core/net.py`). Python on Windows also trusts the intermediate
@@ -1046,7 +1087,21 @@ and a drag from one moves the card without opening anything; let go, the card
 lands as any card does, and the board isn't left rimmed. Self-test boards
 never fetch (`PCWIDGETS_NO_FEEDS`). It draws every size, with pictures and
 without, and the empty states in both themes to `_selftest/_headlines_dark.png`
-and `_headlines_light.png`. The TLS check reads what the board's
+and `_headlines_light.png`. The due soon check never touches the network
+either. A feed written the way Canvas writes one has to come out as titles,
+courses, deadlines and the assignments' own pages. That feed has folded
+lines, an assignment due at 11:59 PM as an all-day date, others at their times
+in UTC, course codes in brackets, links through the calendar and an override.
+Canvas's calendar events stay out, and any other feed's events count, a
+repeating one's instances each its own. The fetch is held to what Headlines'
+is, and a failed fetch keeps what's shown while one that finds nothing due
+empties the card. Nothing past due is listed. A tick has to stay a moment it
+can be taken back in, survive a restart and be forgotten a month after its
+date, and **Show done** has to bring it back. Named courses keep their
+colours. A click on a circle ticks, a click elsewhere opens the assignment,
+and a drag moves the card without either. It draws every size, with ticked
+items shown, and the empty states in both themes to
+`_selftest/_duesoon_dark.png` and `_duesoon_light.png`. The TLS check reads what the board's
 HTTPS trusts - Windows' roots only, and never the expired certificate that broke
 the weather card - without going near the network.
 
