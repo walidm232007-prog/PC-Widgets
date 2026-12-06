@@ -42,6 +42,8 @@ WS_MAXIMIZEBOX = 0x00010000
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
 
 HWND_BOTTOM = 1
 HWND_TOPMOST = -1
@@ -371,6 +373,29 @@ def make_desktop_window(hwnd: int, no_activate: bool = True) -> None:
             style |= WS_EX_NOACTIVATE
         else:
             style &= ~WS_EX_NOACTIVATE
+        _set_style(wt.HWND(hwnd), GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def set_click_through(hwnd: int, on: bool) -> None:
+    """Let clicks fall through a window to whatever is under it, or stop them.
+
+    The Shelf island sits over the most-clicked strip of the screen - the title
+    bars and browser tabs along the top - so whenever it is only showing
+    something it must not take the click aimed at what is beneath it. A
+    layered window marked transparent is passed over when Windows looks for
+    the window under the pointer.
+
+    Turning it off leaves the window layered: Qt draws a translucent window
+    through that style, and removing it would break the drawing.
+    """
+    try:
+        style = _get_style(wt.HWND(hwnd), GWL_EXSTYLE)
+        if on:
+            style |= WS_EX_TRANSPARENT | WS_EX_LAYERED
+        else:
+            style &= ~WS_EX_TRANSPARENT
         _set_style(wt.HWND(hwnd), GWL_EXSTYLE, style)
     except Exception:
         pass
