@@ -243,10 +243,42 @@ def headlines(card) -> None:
     card.speak()
 
 
+def due_soon(card) -> None:
+    """A week of made-up coursework from five courses known by their codes,
+    two of them named, on a clock that stands still at 3 pm on Thursday 10
+    December 2026 - so a render needs no feed and looks the same whenever
+    it's made."""
+    import datetime as dt
+
+    from ..tiles.duesoon import Due
+    fixed = time.mktime((2026, 12, 10, 15, 0, 0, 0, 0, -1))
+    card._now = lambda: fixed
+
+    def at(day: int, *clock: int) -> float:
+        return dt.datetime(2026, 12, day, *(clock or (23, 59, 59))).timestamp()
+
+    def page(course: int, n: int) -> str:
+        return f"https://school.example/courses/{course}/assignments/{n}"
+
+    card.items = [
+        Due("a0", "Problem set 8", "MATH 120", at(3), True, page(2, 8)),        # last week's: gone
+        Due("a2", "Problem set 9", "MATH 120", at(10, 17, 0), False, page(2, 9)),
+        Due("a1", "Lab report: enzyme activity", "BIO 101", at(10), True, page(1, 1)),
+        Due("a3", "Reading response, chapter 12", "ENG 110", at(11), True, page(3, 3)),
+        Due("a4", "Quiz 10: reaction rates", "CHEM 105", at(12, 9, 0), False, page(4, 4)),
+        Due("a5", "Final project proposal", "CS 150", at(14), True, page(5, 5)),
+        Due("a6", "Essay draft: a place you know well", "ENG 110", at(16), True, page(3, 6)),
+        Due("a7", "Exam review worksheet", "MATH 120", at(21), True, page(2, 7)),
+    ]
+    card.config["courses"] = {"BIO 101": "Biology", "MATH 120": "Calculus"}
+    card._ok = True
+    card.speak()
+
+
 _PREPARE = {
     "weather": weather, "stocks": stocks, "outlook": outlook, "media": media,
     "comms": comms, "system": system, "notes": _quiet_notes, "timer": timer,
-    "headlines": headlines,
+    "headlines": headlines, "duesoon": due_soon,
 }
 
 

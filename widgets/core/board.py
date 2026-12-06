@@ -50,6 +50,7 @@ def load_builtin_tiles() -> None:
     from ..tiles.calendar import CalendarWidget
     from ..tiles.clock import ClockWidget
     from ..tiles.comms import CommsWidget
+    from ..tiles.duesoon import DueSoonWidget
     from ..tiles.files import FilesWidget
     from ..tiles.headlines import HeadlinesWidget
     from ..tiles.media import MediaWidget
@@ -64,7 +65,7 @@ def load_builtin_tiles() -> None:
     for cls in (ClockWidget, WeatherWidget, StocksWidget, SystemWidget,
                 DiskWidget, CalendarWidget, NotesWidget, FilesWidget,
                 WorkspaceWidget, MediaWidget, OutlookWidget, CommsWidget,
-                TimerWidget, HeadlinesWidget):
+                TimerWidget, HeadlinesWidget, DueSoonWidget):
         register(cls)
 
 

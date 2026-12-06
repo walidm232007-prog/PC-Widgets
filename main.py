@@ -67,8 +67,8 @@ def selftest() -> int:
     # whatever this PC's desktop runs, and a frame landing mid-check would
     # change what the glass checks see. _check_live_wallpaper covers it.
     os.environ["PCWIDGETS_NO_LIVE_WALLPAPER"] = "1"
-    # Nor fetch the news: a Headlines card added by a check would reach out
-    # to the feeds' sites. Its samples have stories of their own.
+    # Nor fetch the news or a calendar: a Headlines or Due soon card added by
+    # a check would reach out to its feeds. Their samples bring their own.
     os.environ["PCWIDGETS_NO_FEEDS"] = "1"
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QColor, QImage, QPainter
@@ -137,6 +137,8 @@ def selftest() -> int:
                     samples.timer(card)
                 if kind == "headlines":
                     samples.headlines(card)
+                if kind == "duesoon":
+                    samples.due_soon(card)
                 if kind == "outlook":
                     samples.outlook(card)
                 if kind == "comms":
@@ -198,6 +200,7 @@ def selftest() -> int:
     _check_glass_layer(pal_mod.build("dark", "blue"))
     _check_timer(pal_mod.build("dark", "blue"))
     _check_headlines(pal_mod.build("dark", "blue"))
+    _check_due_soon(pal_mod.build("dark", "blue"))
     _check_crop()
     _check_app_window()
     print("all good.")
@@ -3073,6 +3076,415 @@ def _check_headlines(pal) -> None:
           "that gets nothing keeps what's shown; a click opens a story, a drag moves the card "
           "and lands it; "
           "sizes and states in _selftest/_headlines_*.png")
+
+
+def _check_due_soon(pal) -> None:
+    """The Due soon card reads a calendar feed as Canvas writes it, lists
+    what's due soonest first, ticks items off on this PC and opens one on a
+    click - never on a drag - all without the network.
+
+    A feed written as Canvas writes one - icalendar-ruby's CRLF and folded
+    lines, an assignment due at 11:59 PM as an all-day date whose VALUE=DATE
+    comes twice, anything else at its time in UTC, the course's code in
+    brackets after the title, links that go through the calendar, an
+    override with a UID of its own - comes out as titles, courses, deadlines
+    and the assignments' own pages, and Canvas's calendar events stay out.
+    Any other feed's events count as due, a repeating one's instances each
+    its own. Typed links are kept https:// only, webcal:// read as https://,
+    and deadlines read as Reminders writes them. A fetch through a stand-in
+    for net.fetch asks for https:// only, capped, saying nothing but the
+    app's name; a feed that fails leaves the others, and a fetch that fails
+    keeps what's shown while one that finds nothing due empties the card.
+    Self-test boards never fetch (PCWIDGETS_NO_FEEDS). What's past due goes,
+    an all-day item at the end of its day; a tick hides an item after a
+    moment it can still be taken back in, is kept across a restart, and is
+    forgotten a month after its date; Show done brings ticked ones back. A
+    new feed clears the old one's items. Courses can be named, and keep
+    their colours. A click on a circle ticks, a click elsewhere opens the
+    assignment, and a press that moves past DRAG_AFTER picks the card up
+    instead, ticking and opening nothing, and lands it. Every size draws in
+    both themes, with ticked items shown, as do the empty states
+    (_selftest/_duesoon_dark.png, _duesoon_light.png).
+    """
+    import datetime as _dt
+    import time as _t
+
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter
+    from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
+
+    from widgets.core import card as card_mod
+    from widgets.core import net, samples, winapi
+    from widgets.core import palette as pal_mod
+    from widgets.tiles import duesoon as ds
+
+    def local(*when) -> float:
+        return _dt.datetime(*when).timestamp()
+
+    def utc(*when) -> float:
+        return _dt.datetime(*when, tzinfo=_dt.timezone.utc).timestamp()
+
+    # A feed shaped as a real Canvas one, every name in it made up.
+    canvas = "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:icalendar-ruby", "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH", "X-WR-CALNAME:Sam Example Calendar (Canvas)",
+        r"X-WR-CALDESC:Calendar events for the user\, Sam Example",
+        "BEGIN:VEVENT", "DTSTAMP:20261201T140000Z", "UID:event-assignment-501",
+        "DTSTART;VALUE=DATE;VALUE=DATE:20261211", "CLASS:PUBLIC",
+        r"DESCRIPTION:Read the chapter\, then answer:\n\n1. What changed?", "SEQUENCE:0",
+        "SUMMARY:Homework - Chapter 12: Rivers and the people who live by them [42",
+        " 017.202670]",
+        "URL;VALUE=URI:https://school.instructure.com/calendar?include_contexts=cou",
+        " rse_9001&month=12&year=2026#assignment_501",
+        r"X-ALT-DESC;FMTTYPE=text/html:<p>Read the chapter\, then answer:</p>",
+        "END:VEVENT",
+        "BEGIN:VEVENT", "DTSTAMP:20261130T211200Z", "UID:event-assignment-502",
+        "DTSTART:20261212T150500Z", "DTEND:20261212T150500Z", "CLASS:PUBLIC", "SEQUENCE:0",
+        r"SUMMARY:Prelab quiz 10\, part 2 [42018.202670]",
+        "URL;VALUE=URI:https://school.instructure.com/calendar?include_contexts=course_9002"
+        "&month=12&year=2026#assignment_502",
+        "END:VEVENT",
+        "BEGIN:VEVENT", "UID:event-assignment-override-77",
+        "DTSTART;VALUE=DATE;VALUE=DATE:20261214", "SUMMARY:Essay 3 (Section 2) [ENG 110]",
+        "URL;VALUE=URI:https://school.instructure.com/calendar?include_contexts=course_9003"
+        "&month=12&year=2026#assignment_503",
+        "END:VEVENT",
+        "BEGIN:VEVENT", "UID:event-calendar-event-12", "DTSTART:20261211T140000Z",
+        "DTEND:20261211T151500Z", "SUMMARY:Lecture [42017.202670]", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:event-assignment-499", "DTSTART;VALUE=DATE;VALUE=DATE:20261101",
+        "SUMMARY:Syllabus quiz [42017.202670]",
+        "URL;VALUE=URI:https://school.instructure.com/calendar?include_contexts=course_9001"
+        "&month=11&year=2026#assignment_499",
+        "END:VEVENT", "END:VCALENDAR"]) + "\r\n"
+
+    items = ds.due_items(canvas)
+    assert [i.key for i in items] == ["event-assignment-499", "event-assignment-501",
+                                      "event-assignment-502", "event-assignment-override-77"], (
+        f"a Canvas-style feed's assignments: {[i.key for i in items]}")
+    hw, quiz, essay = items[1], items[2], items[3]
+    assert (hw.title, hw.course) == (
+        "Homework - Chapter 12: Rivers and the people who live by them", "42017.202670"), (
+        f"a folded Canvas title and its course: {(hw.title, hw.course)}")
+    assert hw.all_day and hw.due == local(2026, 12, 11, 23, 59, 59), (
+        "an all-day assignment isn't due at the end of its day")
+    assert hw.link == "https://school.instructure.com/courses/9001/assignments/501", (
+        f"a Canvas link through the calendar didn't become the assignment's: {hw.link}")
+    assert (quiz.title, quiz.course, quiz.all_day, quiz.due) == (
+        "Prelab quiz 10, part 2", "42018.202670", False, utc(2026, 12, 12, 15, 5)), (
+        f"a timed Canvas assignment: {(quiz.title, quiz.course, quiz.all_day, quiz.due)}")
+    assert (essay.title, essay.course, essay.link) == (
+        "Essay 3 (Section 2)", "ENG 110",
+        "https://school.instructure.com/courses/9003/assignments/503"), "an override"
+
+    # Any other feed's events count as due; a repeating one's instances each its own.
+    other = "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "BEGIN:VEVENT", "UID:abc123@calendar.example", "DTSTART:20261215T170000Z",
+        "DTEND:20261215T180000Z", "SUMMARY:Group project check-in",
+        "URL:javascript:alert(1)", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:weekly@calendar.example", "DTSTART:20200302T140000Z",
+        "RRULE:FREQ=WEEKLY;COUNT=3", "SUMMARY:Weekly reflection [WRIT 100]", "END:VEVENT",
+        "END:VCALENDAR"]) + "\r\n"
+    got = ds.due_items(other)
+    weekly = [i for i in got if i.title == "Weekly reflection"]
+    assert len(weekly) == 3 and len({i.key for i in weekly}) == 3 and all(
+        i.course == "WRIT 100" for i in weekly), (
+        f"a repeating event's instances: {[(i.key, i.course) for i in weekly]}")
+    check_in = [i for i in got if i.key == "abc123@calendar.example"]
+    assert check_in and (check_in[0].course, check_in[0].link, check_in[0].due) == (
+        "", "", utc(2026, 12, 15, 17, 0)), "another feed's event, or a link that isn't the web's"
+
+    assert ds.direct_link("https://school.instructure.com/calendar?include_contexts=course_1"
+                          "&month=12&year=2026#assignment_2") == (
+        "https://school.instructure.com/courses/1/assignments/2")
+    assert ds.direct_link("https://school.instructure.com/calendar?include_contexts=course_1"
+                          "#sub_assignment_5").endswith("#sub_assignment_5"), (
+        "a calendar link to something else was rewritten")
+    assert ds.direct_link("https://classroom.example/c/1/a/2") == "https://classroom.example/c/1/a/2"
+    assert ds.direct_link("http://school.example/a") == ds.direct_link("javascript:alert(1)") == ""
+    assert ds.split_course("Essay 2 [ENG 110]") == ("Essay 2", "ENG 110")
+    assert ds.split_course("[ENG 110]") == ("[ENG 110]", "")
+    assert ds.split_course("Read [this] first") == ("Read [this] first", "")
+
+    # Typed links: https:// only, webcal:// and http:// asked for over https://.
+    assert ds.clean_feeds("webcal://school.example/feed.ics\n  http://cal.example/a.ics  \n"
+                          "https://school.example/feed.ics\nfile:///C:/cal.ics\n"
+                          "javascript:alert(1)\n\nnot a link") == [
+        "https://school.example/feed.ics", "https://cal.example/a.ics"]
+
+    # Deadlines, as Reminders writes them (10 December 2026 is a Thursday).
+    now = local(2026, 12, 10, 15, 0)
+
+    def due_at(*when, all_day=False):
+        return ds.Due("k", "t", "", local(*when), all_day)
+
+    assert [ds.when_text(due_at(*w), now) for w in (
+        (2026, 12, 10, 23, 59, 59), (2026, 12, 11, 9, 0), (2026, 12, 16, 12, 30),
+        (2026, 12, 21, 0, 5))] == [
+        "Today, 11:59 PM", "Tomorrow, 9:00 AM", "Wednesday, 12:30 PM", "21 Dec, 12:05 AM"]
+    assert ds.when_text(due_at(2026, 12, 16, 12, 30), now, short=True) == "Wed, 12:30 PM"
+    assert ds.when_text(due_at(2026, 12, 11, 9, 0), now, day=False) == "9:00 AM"
+
+    # Fetching, through a stand-in for net.fetch: no network.
+    pages = {"https://school.example/feed.ics": canvas.encode(),
+             "https://cal.example/other.ics": other.encode(),
+             "https://cal.example/page.html": b"<html><body>Not a calendar</body></html>"}
+    asked = []
+
+    def stand_in(url, headers=None, timeout=10, limit=net.MAX_BYTES):
+        asked.append((url, dict(headers or {}), limit))
+        if url in pages:
+            return pages[url]
+        raise OSError("no such page")
+
+    real = net.fetch
+    net.fetch = stand_in
+    try:
+        fetched, failed = ds.fetch([
+            "webcal://school.example/feed.ics", "https://cal.example/page.html",
+            "https://cal.example/gone.ics", "http://cal.example/plain.ics",
+            "https://school.example/feed.ics", "https://cal.example/other.ics"])
+    finally:
+        net.fetch = real
+    assert failed == ["https://cal.example/page.html", "https://cal.example/gone.ics",
+                      "http://cal.example/plain.ics"], failed
+    assert [u for u, _h, _l in asked] == [
+        "https://school.example/feed.ics", "https://cal.example/page.html",
+        "https://cal.example/gone.ics", "https://school.example/feed.ics",
+        "https://cal.example/other.ics"], f"fetched: {[u for u, _h, _l in asked]}"
+    assert set(ds.HEADERS) == {"User-Agent"} and ds.HEADERS["User-Agent"].startswith(
+        "pc-widgets/") and all(h == ds.HEADERS for _u, h, _l in asked), (
+        "a fetch said more than the app's name")
+    assert {lim for _u, _h, lim in asked} == {ds.FEED_LIMIT}
+    keys = [i.key for i in fetched]
+    assert len(keys) == len(set(keys)) == len(items) + len(got), (
+        f"the same feed twice gave repeats, or a feed's items went missing: {keys}")
+    assert [i.due for i in fetched] == sorted(i.due for i in fetched), "not soonest first"
+
+    # The card fetches on a thread of its own, but never on a self-test board.
+    assert os.environ.get("PCWIDGETS_NO_FEEDS"), "the self-test's boards would fetch a calendar"
+    c = ds.DueSoonWidget(pal, "medium", {"feeds": ["https://school.example/feed.ics"]})
+    c.refresh()
+    assert not c._busy and c._fetched_at == 0.0, "a self-test card reached out for its calendar"
+    real_fetch = ds.fetch
+    ds.fetch = lambda feeds: ([ds.Due("n1", "Fresh", "", local(2030, 1, 1, 9, 0))], [])
+    os.environ.pop("PCWIDGETS_NO_FEEDS")
+    try:
+        c.refresh()
+        deadline = _t.monotonic() + 5
+        while (c._busy or not c.items) and _t.monotonic() < deadline:
+            QApplication.processEvents()
+            _t.sleep(0.01)
+    finally:
+        os.environ["PCWIDGETS_NO_FEEDS"] = "1"
+        ds.fetch = real_fetch
+    assert [i.key for i in c.items] == ["n1"] and c._ok, "a fetch's items didn't land on the card"
+    c._result = ([], ["https://school.example/feed.ics"])
+    c._fetched()
+    assert [i.key for i in c.items] == ["n1"] and c._ok is False, "a failed fetch emptied the card"
+    c._result = ([], [])
+    c._fetched()
+    assert c.items == [] and c._ok, "a fetch that found nothing due kept what was shown"
+    assert "https://" not in c.accessibleDescription(), "the card said its feed's link"
+    calls = []
+    c.refresh = lambda: calls.append(1)
+    t0 = 1_800_000_000.0
+    clock = [t0]
+    c._now = lambda: clock[0]
+    c._fetched_at, c._ok = t0 - 60, True
+    c.on_tick()                                  # a minute after a fetch: nothing
+    c._ok = False
+    c.on_tick()                                  # after a failed one: not yet
+    clock[0] = t0 + ds.RETRY_AFTER
+    c.on_tick()                                  # now
+    c._ok, c._fetched_at = True, clock[0] - ds.FETCH_EVERY + 1
+    c.on_tick()
+    clock[0] += 1
+    c.on_tick()                                  # FETCH_EVERY after the last
+    assert len(calls) == 2, f"the card fetched {len(calls)} times, not twice"
+
+    # What's listed: nothing past due; an all-day item until the end of its day.
+    d = ds.DueSoonWidget(pal, "large", {})
+    clock = [local(2026, 12, 11, 15, 0)]
+    d._now = lambda: clock[0]
+    d.items = ds.due_items(canvas)
+    assert [i.key for i in d.shown(clock[0])] == [
+        "event-assignment-501", "event-assignment-502", "event-assignment-override-77"], (
+        "something past due was listed")
+    assert d.shown(local(2026, 12, 11, 23, 59, 58))[0].key == "event-assignment-501", (
+        "an all-day item went before the end of its day")
+    assert d.shown(local(2026, 12, 12, 0, 0, 1))[0].key == "event-assignment-502", (
+        "an item stayed past its due date")
+    assert d.count(clock[0]) == 3
+
+    # A tick: kept, the item there a moment to take it back in, then gone.
+    changes = []
+    d.changed.connect(lambda: changes.append(True))
+    first = d.shown(clock[0])[0]
+    d.toggle_done(first)
+    assert first.key in d.config["done"] and changes, "a tick wasn't saved"
+    assert d.shown(clock[0])[0].key == first.key and d.count(clock[0]) == 2, (
+        "a ticked item went at once, or still counted")
+    clock[0] += ds.DONE_HIDES_AFTER
+    assert first.key not in [i.key for i in d.shown(clock[0])], "a ticked item stayed"
+    d._show_done(True)
+    assert first.key in [i.key for i in d.shown(clock[0])], "Show done didn't bring it back"
+    d._show_done(False)
+    second = d.shown(clock[0])[0]
+    d.toggle_done(second)
+    clock[0] += 0.5
+    d.toggle_done(second)
+    assert second.key not in d.config["done"] and second.key in [
+        i.key for i in d.shown(clock[0])], "a tick couldn't be taken back"
+    again = ds.DueSoonWidget(pal, "large", dict(d.config))
+    again._now = lambda: clock[0]
+    again.items = ds.due_items(canvas)
+    assert first.key not in [i.key for i in again.shown(clock[0])], "a tick didn't survive a restart"
+    clock[0] = first.due + ds.KEEP_DONE_DAYS * 86400 + 60
+    d.toggle_done(second)                        # any tick tidies up
+    assert first.key not in d.config["done"] and second.key in d.config["done"], (
+        f"ticks weren't forgotten a month after their dates: {d.config['done']}")
+
+    # Course names: the codes until named, and colours that stay put.
+    assert d.courses() == ["42017.202670", "42018.202670", "ENG 110"], d.courses()
+    colour = d._course_colour("ENG 110")
+
+    def name_them(dialog):
+        edits = dialog.findChildren(QLineEdit)
+        assert [e.placeholderText() for e in edits] == d.courses(), (
+            "the dialog didn't list every course")
+        edits[0].setText("  Rivers   and People ")
+        return QDialog.Accepted
+
+    d._ask_courses(run=name_them)
+    assert d.config["courses"] == {"42017.202670": "Rivers and People"}, d.config["courses"]
+    assert (d.course_name("42017.202670"), d.course_name("ENG 110")) == (
+        "Rivers and People", "ENG 110")
+    d._ask_courses(run=lambda dialog: QDialog.Rejected)
+    assert d.config["courses"] == {"42017.202670": "Rivers and People"}, (
+        "a cancelled dialog changed the names")
+    assert d._course_colour("ENG 110") == colour, "naming a course moved another's colour"
+
+    # A new feed: the old one's items go.
+    class Asks:
+        @staticmethod
+        def getMultiLineText(*_a, **_k):
+            return "webcal://school.example/feed.ics\nhttp://cal.example/x.ics", True
+
+    real_dialog = ds.QInputDialog
+    ds.QInputDialog = Asks
+    try:
+        f = ds.DueSoonWidget(pal, "medium", {})
+        f.items = [ds.Due("old", "Old", "", local(2030, 1, 1, 9, 0))]
+        f._ask_feeds()
+    finally:
+        ds.QInputDialog = real_dialog
+    assert f.feeds == ["https://school.example/feed.ics", "https://cal.example/x.ics"], f.feeds
+    assert f.items == [] and f._ok is None, "a new feed kept the old one's items"
+
+    # A circle ticks, a click elsewhere opens, a drag moves the card.
+    m = ds.DueSoonWidget(pal, "medium", {})
+    samples.due_soon(m)
+    opened = []
+    m._open = opened.append
+    img = QImage(m.size(), QImage.Format_ARGB32_Premultiplied)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    m.paint_card(p)
+    p.end()
+    assert [i for i, _r, _c in m._rows] == [0, 1, 2], f"the medium card's rows: {m._rows}"
+    assert m.accessibleDescription().startswith("7 due soon. Problem set 9, Today, 5:00 PM."), (
+        m.accessibleDescription())
+
+    def mouse(card, kind, at_):
+        down = kind != QEvent.MouseButtonRelease
+        on_screen = QPointF(at_.x() + card.x(), at_.y() + card.y())
+        ev = QMouseEvent(kind, at_, on_screen,
+                         Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton,
+                         Qt.LeftButton if down else Qt.NoButton, Qt.NoModifier)
+        {QEvent.MouseButtonPress: card.mousePressEvent, QEvent.MouseMove: card.mouseMoveEvent,
+         QEvent.MouseButtonRelease: card.mouseReleaseEvent}[kind](ev)
+
+    _i, row, circle = m._rows[0]
+    words = QPointF(row.right() - 24, row.center().y())
+    mouse(m, QEvent.MouseButtonPress, words)
+    assert m._drag_from is None, "pressing an item picked the card up"
+    mouse(m, QEvent.MouseMove, words + QPointF(3, 2))         # a hand's wobble: still a click
+    mouse(m, QEvent.MouseButtonRelease, words + QPointF(3, 2))
+    assert opened == [m._shown[0].link] and not m._done(), (
+        f"a click on an item opened {opened}, ticks {m._done()}")
+    mouse(m, QEvent.MouseButtonPress, circle.center())
+    mouse(m, QEvent.MouseButtonRelease, circle.center())
+    assert list(m._done()) == [m._shown[0].key] and len(opened) == 1, (
+        "a click on a circle didn't tick its item, or opened it")
+    start = m.pos()
+    held = m._rows[1][2].center()
+    moves = []
+    m.moved.connect(lambda: moves.append(True))
+    animations = winapi.animations_enabled
+    winapi.animations_enabled = lambda: False        # land at once, not over a glide
+    try:
+        mouse(m, QEvent.MouseButtonPress, held)
+        mouse(m, QEvent.MouseMove, held + QPointF(30, 0))
+        assert m._drag_from is not None and m.pos() != start and card_mod._moving is m, (
+            "dragging from a circle didn't move the card")
+        mouse(m, QEvent.MouseButtonRelease, held + QPointF(30, 0))
+    finally:
+        winapi.animations_enabled = animations
+    assert len(m._done()) == 1 and len(opened) == 1, "a drag ticked or opened something"
+    assert card_mod._moving is None and moves and not m._gliding and m._drag_from is None, (
+        "dropping the card didn't land it")
+
+    # Every size, with ticked items shown, and the empty states, in both themes.
+    out = os.path.join(_write_dir(), "_selftest")
+    os.makedirs(out, exist_ok=True)
+    looks = (("items",) * 3, ("done shown",) * 3, ("no feed", "loading", "failed"),
+             ("caught up", "failed", "no feed"))
+    shown = {}
+    for theme in ("dark", "light"):
+        tpal = pal_mod.build(theme, "blue")
+        sheet = QImage(1080, len(looks) * 420 + 40, QImage.Format_ARGB32_Premultiplied)
+        sheet.fill(QColor(30, 30, 34) if theme == "dark" else QColor(236, 236, 240))
+        sp = QPainter(sheet)
+        for line, kinds in enumerate(looks):
+            for x, size, look in zip((40, 260, 660), ds.DueSoonWidget.supported_sizes, kinds):
+                dc = ds.DueSoonWidget(tpal, size, {})
+                if look in ("items", "done shown"):
+                    samples.due_soon(dc)
+                    if look == "done shown":
+                        dc.config["done"] = {"a2": dc.items[1].due, "a3": dc.items[3].due}
+                        dc.config["show_done"] = True
+                else:
+                    dc.config["feeds"] = [] if look == "no feed" else ["https://school.example/f"]
+                    dc._ok = {"loading": None, "failed": False, "caught up": True}.get(look)
+                pic = QImage(dc.size(), QImage.Format_ARGB32_Premultiplied)
+                pic.fill(Qt.transparent)
+                q = QPainter(pic)
+                dc.paint_card(q)
+                q.end()
+                shown[(theme, size, look)] = [i for i, _r, _c in dc._rows]
+                sp.drawImage(x, 20 + line * 420, pic)
+                dc.close()
+                dc.deleteLater()
+        sp.end()
+        sheet.save(os.path.join(out, f"_duesoon_{theme}.png"))
+    for theme in ("dark", "light"):
+        assert shown[(theme, "small", "items")] == [0, 1], "a small card shows the two soonest"
+        assert shown[(theme, "medium", "items")] == [0, 1, 2]
+        assert len(shown[(theme, "large", "items")]) >= 5, (
+            f"a large card's items: {shown[(theme, 'large', 'items')]}")
+        assert shown[(theme, "small", "no feed")] == shown[(theme, "medium", "loading")] == \
+            shown[(theme, "small", "caught up")] == [], "an empty card had something to click"
+    for c_ in (c, d, again, f, m):
+        c_.close()
+        c_.deleteLater()
+    print("  due soon: a Canvas-style feed (folded lines, all-day at 11:59 PM, times in UTC, "
+          "courses by code, links through the calendar) reads as titles, courses, deadlines "
+          "and the assignments' own pages, calendar events left out; https:// only, capped, "
+          "saying only the app's name; a failed fetch keeps what's shown; what's past due "
+          "goes; ticks hide after a moment, survive a restart and are forgotten a month on; "
+          "courses named; a circle ticks, a click opens, a drag moves the card and lands it; "
+          "sizes and states in _selftest/_duesoon_*.png")
 
 
 def _check_layout_mirror() -> None:
