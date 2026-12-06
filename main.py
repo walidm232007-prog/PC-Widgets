@@ -187,6 +187,7 @@ def selftest() -> int:
     _check_timer(pal_mod.build("dark", "blue"))
     _check_headlines(pal_mod.build("dark", "blue"))
     _check_due_soon(pal_mod.build("dark", "blue"))
+    _check_drag_watch()
     _check_crop()
     _check_app_window()
     print("all good.")
@@ -3448,6 +3449,122 @@ def _check_due_soon(pal) -> None:
           "goes; ticks hide after a moment, survive a restart and are forgotten a month on; "
           "courses named; a circle ticks, a click opens, a drag moves the card and lands it; "
           "sizes and states in _selftest/_duesoon_*.png")
+
+
+def _check_drag_watch() -> None:
+    """The Shelf's catcher goes up only for a drag that reaches the top edge
+    right above the island, and never for a press that starts up there.
+
+    A catcher put up at the wrong moment sits over the title bars and tabs at
+    the top of the screen; one left up after the button is let go would take
+    the next click. Both are walked through with made-up pointer paths, so no
+    real mouse or window is involved. Then what a drop carries: a browser's
+    picture described as a file it will write, and which dropped files the
+    Shelf would have to copy because they can vanish.
+    """
+    import struct
+    import tempfile
+
+    from PySide6.QtCore import QMimeData, QPoint, QRect, QUrl
+
+    from widgets.core import dragwatch as dw
+
+    zone = QRect(760, 0, 400, 64)                  # top centre of a 1920 px display
+    signs = {"now": dw.DragSigns()}
+    watch = dw.DragWatch(lambda: zone, signs=lambda: signs["now"],
+                         fullscreen=lambda: False)
+    seen = []
+    watch.armed.connect(lambda: seen.append("up"))
+    watch.disarmed.connect(lambda: seen.append("down"))
+
+    def drag(*points, held=True):
+        for x, y in points:
+            watch.step(held, QPoint(x, y))
+
+    def let_go(x, y):
+        watch.step(False, QPoint(x, y))
+
+    # A file from the middle of the screen, up to the island's spot and onto it.
+    drag((500, 600), (700, 300), (900, 40), (950, 0))
+    assert seen == ["up"], f"catcher not up when the drag reached the edge: {seen}"
+    drag((950, 30))
+    assert seen == ["up"], "catcher came down while the button was still held"
+    let_go(950, 30)
+    assert seen == ["up", "down"] and watch.state == dw.IDLE, (
+        f"catcher left up after the button was let go - it would take the next "
+        f"click: {seen}")
+
+    # The top edge, but away from the island's spot: nothing.
+    seen.clear()
+    drag((200, 500), (100, 0), (300, 0))
+    let_go(300, 0)
+    assert seen == [], f"catcher up for a drag nowhere near the island: {seen}"
+
+    # Near the edge but not on it: nothing.
+    drag((900, 500), (950, 3), (960, 10))
+    let_go(960, 10)
+    assert seen == [], f"catcher up before the drag touched the edge: {seen}"
+
+    # A press that starts up there - a tab or a title bar - even sliding along
+    # the edge right over the island's spot.
+    drag((900, 20), (950, 0), (1000, 1))
+    let_go(1000, 1)
+    assert seen == [], f"catcher up for a press that began in the top strip: {seen}"
+
+    # A window dragged by its title bar to the top, to maximise or snap it.
+    signs["now"] = dw.DragSigns(move_size=True)
+    drag((900, 400), (950, 0))
+    let_go(950, 0)
+    assert seen == [], f"catcher up for a window being moved: {seen}"
+    signs["now"] = dw.DragSigns()
+
+    # A full-screen app in front: a catcher that was up comes down, and the
+    # next press is judged afresh once it has gone.
+    drag((900, 400), (950, 0))
+    assert seen == ["up"], seen
+    watch.set_paused(True)
+    assert seen == ["up", "down"] and watch.state == dw.IDLE, (
+        f"catcher stayed up over a full-screen app: {seen}")
+    watch.set_paused(False)
+    drag((950, 0))
+    let_go(950, 0)
+    assert seen == ["up", "down"], f"a press held across the pause armed it: {seen}"
+
+    # What a browser hands over for a picture: names and sizes it will write.
+    def entry(name, size):
+        flags = 0x40 if size is not None else 0
+        size = size or 0
+        return (struct.pack("<I", flags) + bytes(32) + struct.pack("<I", 0)
+                + bytes(24) + struct.pack("<II", size >> 32, size & 0xFFFFFFFF)
+                + name.encode("utf-16-le").ljust(520, b"\0"))
+
+    blob = struct.pack("<I", 2) + entry("photo.jpg", 48213) + entry("notes.txt", None)
+    assert dw.parse_file_group_descriptor(blob) == [("photo.jpg", 48213),
+                                                    ("notes.txt", None)]
+    assert dw.parse_file_group_descriptor(blob[:300]) == [], "a cut-short blob was read"
+
+    if sys.platform == "win32":
+        handle, temp = tempfile.mkstemp(suffix=".jpg")
+        os.close(handle)
+        try:
+            md = QMimeData()
+            md.setUrls([QUrl.fromLocalFile(temp), QUrl.fromLocalFile(sys.executable),
+                        QUrl("https://example.com/a.jpg")])
+            quick = dw.describe_drop(md)
+            assert [f.drive for f in quick.files] == ["unknown", "unknown"], (
+                "a drag passing over waited for the disk")
+            d = dw.describe_drop(md, full=True)
+            assert [(f.drive, f.vanishing) for f in d.files] == [
+                ("fixed", True), ("fixed", False)], (
+                f"a file in the temp folder must count as vanishing and one on a "
+                f"fixed disk must not: {[(f.drive, f.vanishing) for f in d.files]}")
+            assert d.links == ["https://example.com/a.jpg"] and d.count == 2
+            assert d.has_files and d.label() == "2 files", d.label()
+        finally:
+            os.remove(temp)
+    print("  shelf drag watch: the catcher goes up only for a drag reaching the top edge "
+          "above the island and comes down when it is let go; presses that start up "
+          "there, window moves and full-screen apps let through; drops described")
 
 
 def _check_layout_mirror() -> None:
