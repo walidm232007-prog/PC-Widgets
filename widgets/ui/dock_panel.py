@@ -201,8 +201,8 @@ class DockPanel(QWidget):
         if self.halo is not None:
             self.halo.timer.stop()
             self.halo.hide()
-        self.release()
         self._leaving, self._alpha = False, 0.0
+        self.release()
 
     def _run(self, g0, a0, g1, a1, ms, curve):
         self._anim.stop()

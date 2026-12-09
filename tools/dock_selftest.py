@@ -777,6 +777,205 @@ def check_music_menu(app, out):
           "with neon when on; a click outside or on the music again closes it")
 
 
+def _tool_window(app, x, y, w, h, on_top=False):
+    """A frameless tool window parked off every monitor: no taskbar button,
+    never activated, never on screen."""
+    flags = Qt.Tool | Qt.FramelessWindowHint | (Qt.WindowStaysOnTopHint if on_top else Qt.Widget)
+    win = QWidget(None, flags)
+    win.setAttribute(Qt.WA_ShowWithoutActivating)
+    win.setGeometry(x, y, w, h)
+    win.show()
+    return win
+
+
+def _test_dock(b):
+    """A dock that reads no desktop and reserves no strip of the screen, never mapped."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from widgets.ui.dock_previews import WindowPreviews
+    stack = ExitStack()
+    for target, name, value in ((GlassDock, "_poll", None), (Watcher, "start", None),
+                                (shell, "WindowEvents", None), (shell.WorkArea, "reserve", None),
+                                (winapi, "fullscreen_monitor", lambda: None),
+                                (shell, "maximised_on", lambda hwnds, monitor: False),
+                                (WindowPreviews, "offscreen", True)):
+        stack.enter_context(patch.object(target, name, value) if value is not None
+                            else patch.object(target, name))
+    dock = GlassDock(b)
+    dock.setAttribute(Qt.WA_DontShowOnScreen)
+    return dock, stack
+
+
+def _click(dock, at, button=Qt.LeftButton):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+    where = dock.mapToGlobal(at)
+    dock.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, at, where, button, button,
+                                     Qt.NoModifier))
+    dock.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, at, where, button,
+                                       Qt.NoButton, Qt.NoModifier))
+
+
+def check_previews_window_closed(app):
+    """A window closing while its preview is up - from the preview's own close
+    button, say - leaves a thumbnail the compositor has already dropped, and
+    every call on it fails. Its card goes at the dock's next read, the panel
+    still folds away, and a click on the dock still lands. Before, letting go
+    of such a thumbnail raised every time, and every click on the dock put the
+    previews away first, so the dock ignored clicks until the board restarted.
+    The windows are tool windows parked off every monitor; nothing is mapped."""
+    from widgets.ui import dock_previews as dp
+
+    # A thumbnail on its own: once its window is destroyed, nothing on it raises.
+    host, gone = _tool_window(app, -32000, -32000, 300, 200), _tool_window(app, -31000, -32000, 300, 200)
+    pump(app, 0.1)
+    thumb = shell.Thumbnail(int(host.winId()), int(gone.winId()))
+    assert thumb.size() == (300, 200), f"source size {thumb.size()}"
+    gone_hwnd = int(gone.winId())
+    gone.destroy()
+    assert not shell.u.IsWindow(gone_hwnd), "the window pictured was not destroyed"
+    assert thumb.size() == (0, 0), "a closed window's thumbnail still has a size"
+    thumb.place(0, 0, 30, 20)
+    thumb.close()
+    assert thumb.handle is None, "closing a closed window's thumbnail kept its handle"
+    thumb.close()
+    host.close()
+
+    sources = [_tool_window(app, -30000 + i * 1000, -31000, w, h)
+               for i, (w, h) in enumerate(((800, 500), (400, 600), (600, 400)))]
+    pump(app, 0.1)
+    b = TestBoard()
+    b.state.dock_replace_taskbar = False
+    dock, patches = _test_dock(b)
+    try:
+        b.set_dock("enabled", True)
+        tasks = [shell.Task(int(s.winId()), f"Closing test {n}", r"C:\Apps\closing.exe")
+                 for n, s in enumerate(sources)]
+        dock._snap = Snapshot(tasks=tasks)
+        dock._rebuild()
+        dock._row_key = None
+        dock._place()
+        app_hit = next(item for item in dock._items
+                       if item[0].startswith("app:") and item[2].windows)
+        dock._hover = app_hit[0]
+        dock._show_previews()
+        pump(app, dp.SHOW_MS / 1000 + 0.1)
+        panel = dock._previews
+        assert dock._previews_up() and len(panel.cards) == 3 and \
+            all(c.picture is not None for c in panel.cards), "the previews did not come up"
+
+        # One window closes while its preview shows; the dock reads the desktop.
+        sources[2].destroy()
+        panel._frame(panel.geometry(), 1.0)          # its picture placed again
+        dock._snap = Snapshot(tasks=tasks[:2])
+        dock._rebuild()
+        dock._relayout()
+        dock._refresh_previews()
+        assert dock._previews_up() and len(panel.cards) == 2, "a closed window kept its card"
+
+        # Another closes and the previews are put away before the next read.
+        sources[1].destroy()
+        dock.hide_previews()
+        pump(app, dp.HIDE_MS / 1000 + 0.15)
+        assert not panel.isVisible() and not panel.cards, \
+            "the previews kept a closed window's card after folding away"
+
+        # The click: it reaches the app.
+        opened = []
+        dock._open = opened.append
+        dock._snap = Snapshot(tasks=tasks[:1])
+        dock._rebuild()
+        dock._relayout()
+        hit = next(item for item in dock._items if item[0].startswith("app:"))
+        _click(dock, hit[1].center())
+        assert len(opened) == 1, "a click on the dock did not reach the app"
+
+        # Even if putting the previews away fails, the click is already taken.
+        def broken():
+            raise RuntimeError("the previews failed")
+        dock.hide_previews = broken
+        try:
+            _click(dock, hit[1].center())
+        except RuntimeError:
+            pass
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QMouseEvent
+        at = hit[1].center()
+        dock.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, at, dock.mapToGlobal(at),
+                                           Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        assert len(opened) == 2, "the previews failing cost the click"
+        del dock.hide_previews
+    finally:
+        dock.close()
+        patches.close()
+        for s in sources:
+            s.close()
+    print("PASS: a window closing under its preview leaves no stuck thumbnail: its card goes, "
+          "the previews fold away, and clicks on the dock still reach the app - even when "
+          "putting the previews away fails")
+
+
+def check_stays_on_top(app):
+    """An ordinary window stacked over the dock where they overlap is noticed
+    (shell.buried) and the dock comes back on top; one below it, or above it
+    elsewhere, is not and nothing moves. Two tool windows parked off every
+    monitor play the dock and an app's window: neither reaches the screen or
+    takes the focus."""
+    from unittest.mock import patch
+    top = _tool_window(app, -30000, -30000, 200, 80, on_top=True)
+    plain = _tool_window(app, -30000, -30000, 200, 80)
+    pump(app, 0.1)
+    t, p = int(top.winId()), int(plain.winId())
+    NO_MOVE_SIZE_ACTIVATE = 0x1 | 0x2 | 0x10
+
+    def plain_over_top():
+        # As such a window gets there: the always-on-top one is out of its
+        # layer and the other comes forward, landing just above it.
+        winapi.bring_to_front(t, topmost=False)
+        shell.u.SetWindowPos(p, None, 0, 0, 0, 0, NO_MOVE_SIZE_ACTIVATE)   # HWND_TOP
+    try:
+        assert not shell.buried(t), "an always-on-top window counted as buried"
+        plain_over_top()
+        assert shell.buried(t), "an ordinary window on top of it went unnoticed"
+        winapi.bring_to_front(t, topmost=True)
+        assert not shell.buried(t), "back on top, still counted as buried"
+        plain.move(-25000, -25000)
+        pump(app, 0.05)
+        plain_over_top()
+        assert not shell.buried(t), "a window above it but elsewhere counted"
+    finally:
+        top.close()
+        plain.close()
+
+    b = TestBoard()
+    b.state.dock_replace_taskbar = False
+    raised = []
+    dock, patches = _test_dock(b)
+    try:
+        with patch.object(winapi, "bring_to_front",
+                          lambda hwnd, topmost: raised.append((hwnd, topmost))):
+            b.set_dock("enabled", True)
+            assert dock.isVisible(), "the dock did not come up"
+            hwnd = int(dock.winId())
+            with patch.object(shell, "buried", lambda h: False):
+                raised.clear()
+                dock._refresh()
+                assert not raised, f"raised with nothing over it: {raised}"
+                dock._slide(True)
+                assert raised == [(hwnd, True)], f"not on top as it rose: {raised}"
+                pump(app, 0.25)
+            with patch.object(shell, "buried", lambda h: h == hwnd):
+                raised.clear()
+                dock._refresh()
+                assert raised == [(hwnd, True)], f"not back on top when buried: {raised}"
+    finally:
+        dock.close()
+        patches.close()
+    print("PASS: an ordinary window stacked over the dock is noticed, and the dock comes back "
+          "on top - checked at every read and on rising from the edge; one beside it or "
+          "under it moves nothing")
+
+
 def check_cover_fade(app, out, board):
     """Covers cross-fade as on the Now Playing widget: a new track dissolves
     one into the next over ART_FADE_MS; a fresh copy of the same sleeve -
@@ -1751,6 +1950,8 @@ def main():
     check_rehide(app)
     check_previews(app, out)
     check_music_menu(app, out)
+    check_previews_window_closed(app)
+    check_stays_on_top(app)
     if args.windows:
         check_windows(app, board, out)
     if args.live:
