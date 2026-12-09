@@ -288,6 +288,46 @@ def report(msg: str) -> None:
         pass
 
 
+def log_uncaught() -> None:
+    """Write down every exception nothing caught, on any thread.
+
+    The board runs under pythonw, which has nowhere to print, and PySide hands
+    an exception raised in a Qt handler - a click, a timer, a paint - to
+    sys.excepthook and carries on. Printed nowhere, a handler failing on every
+    click looked like a dock that had stopped listening, and nothing anywhere
+    said why. Each distinct failure is written once, to both logs (see
+    report), so one failing sixty times a second can't flood them.
+    """
+    import sys
+    import threading
+    import traceback
+
+    seen: set = set()
+    default = sys.excepthook
+
+    def hook(kind, value, tb):
+        try:
+            last = traceback.extract_tb(tb)[-1:] if tb else []
+            key = (kind.__name__,) + ((last[0].filename, last[0].lineno) if last else ())
+            if key not in seen and len(seen) < 50:
+                seen.add(key)
+                report("uncaught " + "".join(
+                    traceback.format_exception(kind, value, tb)).rstrip())
+        except Exception:
+            pass
+        try:
+            default(kind, value, tb)        # still printed, where there's a console
+        except Exception:
+            pass
+
+    def thread_hook(args):
+        if args.exc_type is not SystemExit:
+            hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = hook
+    threading.excepthook = thread_hook
+
+
 def save(state: BoardState, allow_empty: bool = False) -> bool:
     """Write the board, refusing to replace a real layout with an empty one.
 

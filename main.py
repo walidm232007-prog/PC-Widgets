@@ -5624,6 +5624,7 @@ def run(open_window: bool = True) -> int:
     from widgets.tray import WidgetTray
 
     winapi.set_app_id(APP_ID)           # before any window exists
+    store.log_uncaught()                # a failing handler is written down, not lost
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("PC Widgets")

@@ -823,7 +823,15 @@ class Thumbnail:
     """A live picture of another window, drawn by the compositor into one of
     ours - what the taskbar's previews are. The destination window must not
     be layered: Qt makes a see-through frameless window layered, and the
-    compositor never draws a thumbnail into one, though it registers."""
+    compositor never draws a thumbnail into one, though it registers.
+
+    Once the window pictured has closed, every call on its thumbnail fails
+    with E_INVALIDARG, and the HRESULT these calls are declared to return
+    turns each failure into an OSError. Only registering may raise. An
+    unregister that raised kept its handle and failed again on every later
+    try, so the previews could never let go of it - and every click on the
+    dock puts the previews away first, so the dock stopped answering clicks
+    altogether, with nothing on screen or in a log to say why."""
 
     def __init__(self, dest: int, source: int):
         self.handle = W.HANDLE()
@@ -834,8 +842,12 @@ class Thumbnail:
 
     def size(self) -> tuple[int, int]:
         s = SIZE()
-        if not self.handle or dwm.DwmQueryThumbnailSourceSize(self.handle, C.byref(s)):
+        if not self.handle:
             return 0, 0
+        try:
+            dwm.DwmQueryThumbnailSourceSize(self.handle, C.byref(s))
+        except OSError:
+            return 0, 0                 # the window has closed
         return s.cx, s.cy
 
     def place(self, left: int, top: int, right: int, bottom: int, opacity: int = 255) -> None:
@@ -845,12 +857,18 @@ class Thumbnail:
             props.rcDestination = W.RECT(left, top, right, bottom)
             props.opacity = max(0, min(255, opacity))
             props.fVisible, props.fSourceClientAreaOnly = opacity > 0, False
-            dwm.DwmUpdateThumbnailProperties(self.handle, C.byref(props))
+            try:
+                dwm.DwmUpdateThumbnailProperties(self.handle, C.byref(props))
+            except OSError:
+                pass                    # the window has closed: its card goes at the next read
 
     def close(self) -> None:
-        if self.handle:
-            dwm.DwmUnregisterThumbnail(self.handle)
-            self.handle = None
+        handle, self.handle = self.handle, None
+        if handle:
+            try:
+                dwm.DwmUnregisterThumbnail(handle)
+            except OSError:
+                pass                    # the window closed first, and its picture went with it
 
 
 def round_corners(hwnd: int) -> None:
@@ -908,6 +926,56 @@ def is_start(hwnd: int) -> bool:
         known = _start_pids[pid.value] = \
             os.path.basename(process_path(pid.value)).lower() in _START_HOSTS
     return known
+
+
+GW_HWNDPREV = 3
+try:
+    # Windows 8 and later: the z-order band a window is in. Start, search and
+    # the notification centre sit in bands above every desktop window,
+    # always-on-top or not, so only windows in the dock's own band count.
+    _band = u.GetWindowBand
+    _band.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+    _band.restype = W.BOOL
+except AttributeError:
+    _band = None
+
+
+def window_band(hwnd: int) -> int:
+    if _band is None:
+        return 0
+    band = W.DWORD()
+    return band.value if _band(hwnd, C.byref(band)) else 0
+
+
+def buried(hwnd: int) -> bool:
+    """Whether an ordinary window - one not always on top - is stacked over
+    this one where the two overlap.
+
+    Windows puts a window coming forward just above the first ordinary window
+    in its list. That is normally below every always-on-top window, but
+    ordinary windows do get in among them: one PC had an app's hidden helper
+    windows above a whole run of always-on-top ones, the dock among them.
+    From then on every window brought forward landed over the dock, and the
+    dock, already always on top, was never told to come back up - so clicks
+    on it went to the window over it. Reading the windows above it costs
+    microseconds."""
+    mine = W.RECT()
+    if not u.GetWindowRect(hwnd, C.byref(mine)):
+        return False
+    band = window_band(hwnd)
+    h, steps = u.GetWindow(hwnd, GW_HWNDPREV), 0
+    while h and steps < 4096:
+        steps += 1
+        if not u.GetWindowLongPtrW(h, -20) & 0x8 and u.IsWindowVisible(h) \
+                and window_band(h) == band:
+            cloaked, r = W.DWORD(), W.RECT()
+            dwm.DwmGetWindowAttribute(h, 14, C.byref(cloaked), C.sizeof(cloaked))
+            if not cloaked.value and u.GetWindowRect(h, C.byref(r)) and \
+                    r.left < mine.right and mine.left < r.right and \
+                    r.top < mine.bottom and mine.top < r.bottom:
+                return True
+        h = u.GetWindow(h, GW_HWNDPREV)
+    return False
 
 
 def maximised_on(hwnds, monitor) -> bool:

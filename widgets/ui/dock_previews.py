@@ -71,11 +71,14 @@ class WindowPreviews(DockPanel):
         self.present(fresh and self.isVisible())
 
     def release(self):
-        for c in self.cards:
+        """Let go of every picture. The cards go first, so that nothing a
+        picture does on its way out can leave one behind to fail again at
+        every later release (see shell.Thumbnail)."""
+        cards, self.cards = self.cards, []
+        self._hover = self._pressed = None
+        for c in cards:
             if c.picture is not None:
                 c.picture.close()
-        self.cards = []
-        self._hover = self._pressed = None
 
     def _reset(self):
         super()._reset()

@@ -1033,6 +1033,7 @@ class GlassDock(QWidget):
                 self._edge_timer.start()
                 if self.isVisible():
                     self._slide(False)
+            self._stay_on_top()
             return
         if self._auto:
             self._auto = False
@@ -1060,6 +1061,24 @@ class GlassDock(QWidget):
                 self._frame.start()
         self._sync_neon()
         self._sync_behind()
+        self._stay_on_top()
+
+    def _stay_on_top(self, force=False):
+        """Back over the windows if an ordinary one has got on top of the dock
+        (see shell.buried), checked every second and soon after the foreground
+        changes - its open panels too, so they stay in front of it. Rising
+        from below the screen's edge it comes up on top regardless (force):
+        down there nothing overlaps it, so the check would see nothing."""
+        if self.preview or not self.isVisible():
+            return
+        hwnd = int(self.winId())
+        if not force and not shell.buried(hwnd):
+            return
+        winapi.bring_to_front(hwnd, topmost=True)
+        previews = self._previews
+        for panel in (getattr(previews, "halo", None), previews, self._music):
+            if panel is not None and panel.isVisible():
+                winapi.bring_to_front(int(panel.winId()), topmost=True)
 
     # -- seeing through to the windows behind (behind.py) ----------------- #
     def _sync_behind(self):
@@ -1168,6 +1187,8 @@ class GlassDock(QWidget):
             self._sync_neon()
         elif not up and not self.isVisible():
             return
+        if up:
+            self._stay_on_top(force=True)   # over the window that filled the screen
         self.move(rect.x(), self.y())
         # The dock is drawn once for the whole slide, its glass sampled where
         # it rests up, and only the window moves. Re-rendering it for the
@@ -1905,16 +1926,19 @@ class GlassDock(QWidget):
                    for panel in (self._previews, self._music))
 
     def mousePressEvent(self, event):
-        self.hide_previews()                    # a click acts on the app; the taskbar's go too
         hit = self._hit(event.position())
-        if not hit or hit[0] != "music":
-            self.close_music()                  # its release toggles it instead
         if event.button() in (Qt.LeftButton, Qt.MiddleButton) and hit:
             self._pressed = hit[0]
             # Whether the hidden icons were open as the arrow went down - by the
             # release the click may already have started to dismiss them.
             self._flyout_at_press = hit[0] == "tray" and bool(shell.overflow_window())
             self.invalidate()
+        # A click acts on the app; the previews go, as the taskbar's do. After
+        # the press is taken, so nothing going wrong in them can cost the click:
+        # it once did, on every click, until the board was restarted.
+        self.hide_previews()
+        if not hit or hit[0] != "music":
+            self.close_music()                  # its release toggles it instead
 
     def mouseReleaseEvent(self, event):
         hit = self._hit(event.position())
