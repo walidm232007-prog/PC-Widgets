@@ -20,6 +20,9 @@ class CalendarWidget(WidgetCard):
     supported_sizes = ("small", "medium", "large")
     refresh_ms = 60_000        # only needs to notice midnight
 
+    def takes_glass_text(self) -> bool:
+        return self.size_class == "small"         # the month grid's days are too small
+
     def paint_content(self, p, r: QRectF) -> None:
         today = date.today()
         if self.size_class == "small":
@@ -38,8 +41,8 @@ class CalendarWidget(WidgetCard):
         pal = self.palette_
         self.text(p, QRectF(r.left(), r.top(), r.width(), 20),
                   today.strftime("%a").upper(), 13, pal.bad, QFont.Bold)
-        self.text(p, QRectF(r.left(), r.top() + 20, r.width(), 62),
-                  str(today.day), 52, pal.text, QFont.DemiBold)
+        self.big_text(p, QRectF(r.left(), r.top() + 20, r.width(), 62),
+                      str(today.day), 52, pal.text, QFont.DemiBold)
 
     def _month(self, p, r: QRectF, today: date) -> None:
         pal = self.palette_

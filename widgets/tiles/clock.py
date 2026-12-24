@@ -254,6 +254,11 @@ class ClockWidget(WidgetCard):
     def _flip_block(cls, now: datetime):
         return (cls._hour12(now), f"{now.minute:02d}", now.strftime("%p").upper())
 
+    def takes_glass_text(self) -> bool:
+        # The digital faces: the dials have no large figures, and the flip
+        # clock's are printed on its flaps.
+        return self.face == ("digital" if self.size_class == "small" else "classic")
+
     def paint_content(self, p, r: QRectF) -> None:
         now = datetime.now()
         face = self.face
@@ -502,12 +507,8 @@ class ClockWidget(WidgetCard):
         path.addText(0, 0, f, text)
         path.setFillRule(Qt.WindingFill)
         b = path.boundingRect()
-        p.save()
-        p.translate(card.center().x() - b.center().x(), card.center().y() - b.center().y())
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(pal.text))
-        p.drawPath(path)
-        p.restore()
+        path.translate(card.center().x() - b.center().x(), card.center().y() - b.center().y())
+        self.figure(p, path, pal.text)
 
     # ------------------------------------------------------------------ #
     #  Medium: Digital (the original)
@@ -736,7 +737,8 @@ class ClockWidget(WidgetCard):
         """The time's font, built from the saved weight, italic and width."""
         return self.font(
             size,
-            int(self.config.get("time_weight", DEFAULT_WEIGHT)),
+            int(self.config.get("time_weight",
+                                QFont.Bold if self.glass_text else DEFAULT_WEIGHT)),
             italic=bool(self.config.get("time_italic", False)),
             stretch=int(self.config.get("time_stretch", 0)),
         )
@@ -769,8 +771,12 @@ class ClockWidget(WidgetCard):
 
         p.setFont(time_font)
         p.setPen(QColor(pal.text))
-        p.drawText(QRectF(left, band.top(), w_time, band.height()),
-                   Qt.AlignLeft | Qt.AlignVCenter, hhmm)
+        time_box = QRectF(left, band.top(), w_time, band.height())
+        if self.glass_text:
+            self.figure(p, self.text_shape(p, time_box, hhmm, time_font,
+                                           Qt.AlignLeft | Qt.AlignVCenter), pal.text)
+        else:
+            p.drawText(time_box, Qt.AlignLeft | Qt.AlignVCenter, hhmm)
         # AM/PM sits on the time's baseline rather than its centre.
         p.setFont(suffix_font)
         p.setPen(QColor(pal.text_dim))
