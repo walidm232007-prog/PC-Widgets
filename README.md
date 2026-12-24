@@ -161,6 +161,19 @@ new copy finds the running one's hidden control window, hands it the right to
 come to the foreground, asks it to open its window and exits — about a tenth of
 a second.
 
+## Glass text
+
+The clock's digital faces, System, Storage, the Agenda and the small Calendar can
+set their largest text in glass: **Text → Large text → Glass** in the app, or
+right-click → Appearance → Glass text. The letters show what's behind the card,
+without the card's tint, bent along their edges and lit from the top left. They
+follow a live wallpaper as the card's own glass does.
+
+It's per widget and off until picked. Only large text changes, since small type
+is too thin to see through. The picture inside the letters is always mixed with
+the text colour, enough to stay readable on any wallpaper, and more over a photo
+or on a light card (`widgets/core/letters.py`).
+
 ## Background photos
 
 Every widget except Now Playing can have a photo behind it — **Choose photo…**

@@ -47,6 +47,9 @@ class SystemWidget(WidgetCard):
         self.mem = winapi.memory()
         self.history.append(self.cpu)
 
+    def takes_glass_text(self) -> bool:
+        return True
+
     def _colour(self, pct: float) -> str:
         """White until it actually matters, then amber, then red.
 
@@ -60,10 +63,12 @@ class SystemWidget(WidgetCard):
     def paint_content(self, p, r: QRectF) -> None:
         pal = self.palette_
         self.label(p, QRectF(r.left(), r.top(), r.width(), 12), "System")
+        # Glass needs a stroke wide enough to see through.
+        weight = QFont.Bold if self.glass_text else QFont.DemiBold
 
         if self.size_class == "small":
-            self.text(p, QRectF(r.left(), r.top() + 18, r.width(), 44),
-                      f"{self.cpu:.0f}%", 34, self._colour(self.cpu), QFont.DemiBold)
+            self.big_text(p, QRectF(r.left(), r.top() + 18, r.width(), 44),
+                          f"{self.cpu:.0f}%", 34, self._colour(self.cpu), weight)
             self.text(p, QRectF(r.left(), r.top() + 60, r.width(), 16),
                       "CPU", 9, pal.text_dim)
             self.bar(p, QRectF(r.left(), r.bottom() - 26, r.width(), 6),
@@ -80,8 +85,8 @@ class SystemWidget(WidgetCard):
 
         col = r.left() + r.width() * 0.60
         w = r.width() - (col - r.left())
-        self.text(p, QRectF(col, r.top() + 14, w, 40),
-                  f"{self.cpu:.0f}%", 30, self._colour(self.cpu), QFont.DemiBold)
+        self.big_text(p, QRectF(col, r.top() + 14, w, 40),
+                      f"{self.cpu:.0f}%", 30, self._colour(self.cpu), weight)
         self.text(p, QRectF(col, r.top() + 50, w, 14), "CPU", 9, pal.text_dim)
 
         self.bar(p, QRectF(col, r.top() + 72, w, 6), self.mem.percent / 100.0,
@@ -144,6 +149,9 @@ class DiskWidget(WidgetCard):
     def on_tick(self) -> None:
         self.info = winapi.disk(self.drive)
 
+    def takes_glass_text(self) -> bool:
+        return True
+
     def paint_content(self, p, r: QRectF) -> None:
         pal = self.palette_
         self.label(p, QRectF(r.left(), r.top(), r.width(), 12), "Storage")
@@ -189,5 +197,11 @@ class DiskWidget(WidgetCard):
         p.setPen(QPen(QColor(colour), width, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(inner, 90 * 16, -int(360 * 16 * max(0.0, min(1.0, frac))))
 
-        self.text(p, rect, f"{frac * 100:.0f}%", 13, pal.text, QFont.DemiBold,
-                  align=Qt.AlignCenter)
+        s = f"{frac * 100:.0f}%"
+        if self.glass_text:
+            # As large as the ring leaves room for: at 13 points there'd be
+            # nothing of the letters to see through.
+            size = 17.0 if len(s) < 4 else 14.0
+            self.big_text(p, rect, s, size, pal.text, QFont.Bold, Qt.AlignCenter)
+            return
+        self.text(p, rect, s, 13, pal.text, QFont.DemiBold, align=Qt.AlignCenter)

@@ -111,6 +111,9 @@ class OutlookWidget(WidgetCard):
             self._spines[calendar] = SPINES[len(self._spines) % len(SPINES)]
         return self._spines[calendar]
 
+    def takes_glass_text(self) -> bool:
+        return True
+
     def paint_content(self, p, r: QRectF) -> None:
         pal = self.palette_
         today = dt.date.today()
@@ -122,10 +125,10 @@ class OutlookWidget(WidgetCard):
         # --- header ----------------------------------------------------- #
         self.text(p, QRectF(r.left(), r.top(), r.width(), 18),
                   today.strftime("%A").upper(), 10, pal.bad, QFont.Bold)
-        self.text(p, QRectF(r.left(), r.top() + 16, r.width() * 0.6, 34),
-                  today.strftime("%-d %B") if False else
-                  today.strftime("%d %B").lstrip("0"),
-                  22, pal.text, QFont.DemiBold)
+        self.big_text(p, QRectF(r.left(), r.top() + 16, r.width() * 0.6, 34),
+                      today.strftime("%d %B").lstrip("0"), 22, pal.text,
+                      # Glass needs a stroke wide enough to see through.
+                      QFont.Bold if self.glass_text else QFont.DemiBold)
 
         agenda = self.agenda
         groups = agenda.by_day(7 if large else 3)

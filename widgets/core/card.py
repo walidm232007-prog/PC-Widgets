@@ -26,12 +26,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QImage,
-    QAction, QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter,
+    QAction, QBrush, QColor, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPainter,
     QPainterPath, QPen,
 )
 from PySide6.QtWidgets import QMenu, QWidget
 
-from . import displays, imagefit, magnet, typography, winapi
+from . import displays, imagefit, letters, magnet, typography, winapi
 from .palette import Palette
 
 # --------------------------------------------------------------------------- #
@@ -435,6 +435,10 @@ class WidgetCard(QWidget):
         # something has asked for a repaint since, whether the repaint asked
         # for is for new glass alone, and whether a picture covers the glass.
         self._over_kept = None
+        # Glass text: what the content just drawn asked for - (Glass, alpha) -
+        # and every piece worked out lately, by what it says and where.
+        self._letters: list = []
+        self._letters_kept: Dict[tuple, letters.Glass] = {}
         self._over_stale = True
         self._glass_only = False
         self._covered = False
@@ -719,7 +723,7 @@ class WidgetCard(QWidget):
         self.update()
 
     def reset_appearance(self) -> None:
-        for key in ("bg", "fg", "fill", "image", "crop"):
+        for key in ("bg", "fg", "fill", "text", "image", "crop"):
             self.config.pop(key, None)
         self.palette_ = self._effective_palette()
         self.on_appearance_changed()
@@ -839,10 +843,12 @@ class WidgetCard(QWidget):
                 q.end()
                 img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
                 img.setDevicePixelRatio(dpr)
-                kept = self._over_kept = (key, img)
+                kept = self._over_kept = (key, img, self._letters)
             p.drawImage(QPointF(0, 0), kept[1])
+            self._paint_letters(p, r, kept[2], layer, liquid or frosted)
         else:
             self._paint_over(p, r, path, layer, liquid, frosted)
+            self._paint_letters(p, r, self._letters, layer, liquid or frosted)
         p.setBrush(Qt.NoBrush)
         p.setPen(Qt.NoPen)
         self.paint_live(p, QRectF(r.left() + PAD, r.top() + PAD,
@@ -920,7 +926,109 @@ class WidgetCard(QWidget):
                        r.width() - PAD * 2, r.height() - PAD * 2)
         p.setBrush(Qt.NoBrush)
         p.setPen(Qt.NoPen)
+        self._letters = []
         self.paint_content(p, inner)
+
+    # -- glass text ------------------------------------------------------- #
+    def takes_glass_text(self) -> bool:
+        """Whether the card, as it is now, has figures big enough to be glass.
+        Small type never is: a letter two pixels wide can't show anything."""
+        return False
+
+    @property
+    def glass_text(self) -> bool:
+        return (self.config.get("text") == "glass" and letters.available()
+                and self.takes_glass_text())
+
+    def figure(self, p: QPainter, path: QPainterPath, colour: str,
+               alpha: float = 1.0) -> None:
+        """Set a shape in the text's colour - or in glass, when the card's
+        text is glass. Glass shows what's behind the card, which may change
+        many times a second, so only its shadow is drawn here, with the
+        content; paint_card draws the letters themselves over it."""
+        if not self.glass_text:
+            p.save()
+            p.setOpacity(p.opacity() * alpha)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(colour))
+            p.drawPath(path)
+            p.restore()
+            return
+        t, b = p.worldTransform(), path.boundingRect()
+        n = path.elementCount()
+        flat = self.palette_.card if self.solid_bg and not self._covered else ""
+        key = (n, hash(tuple((path.elementAt(i).x, path.elementAt(i).y) for i in range(n))),
+               b.x(), b.y(), b.width(), b.height(), colour, flat, self._covered,
+               p.device().devicePixelRatioF(), t.m11(), t.m12(), t.dx(), t.dy())
+        glass = self._letters_kept.pop(key, None)
+        if glass is None:
+            extra = letters.wash_on(QColor(flat), QColor(colour)) if flat else (
+                letters.PHOTO_WASH if self._covered else 0.0)
+            glass = letters.Glass(path, QColor(colour), p, extra)
+        self._letters_kept[key] = glass             # most recent last
+        while len(self._letters_kept) > 4:
+            self._letters_kept.pop(next(iter(self._letters_kept)))
+        self._letters.append((glass, alpha))
+        p.save()
+        p.setOpacity(p.opacity() * alpha)
+        glass.lay(p, glass.shadow)
+        p.restore()
+
+    def big_text(self, p: QPainter, rect: QRectF, s: str, size: float, color: str,
+                 weight: int = QFont.Normal,
+                 align=Qt.AlignLeft | Qt.AlignVCenter) -> None:
+        """text(), for the card's main figure: glass when its text is."""
+        if not self.glass_text:
+            self.text(p, rect, s, size, color, weight, align)
+            return
+        self.figure(p, self.text_shape(p, rect, s, self.font(size, weight), align), color)
+
+    @staticmethod
+    def text_shape(p: QPainter, rect: QRectF, s: str, f: QFont, align) -> QPainterPath:
+        """The outline of ``s`` where drawText would put it on one line."""
+        fm = QFontMetricsF(f, p.device())
+        x, y = rect.left(), rect.top()
+        if align & Qt.AlignHCenter:
+            x += (rect.width() - fm.horizontalAdvance(s)) / 2.0
+        elif align & Qt.AlignRight:
+            x += rect.width() - fm.horizontalAdvance(s)
+        if align & Qt.AlignVCenter:
+            y += (rect.height() - fm.height()) / 2.0
+        return letters.outline(f, s, QPointF(x, y + fm.ascent()))
+
+    def _paint_letters(self, p: QPainter, r: QRectF, wanted, layer, on_glass: bool) -> None:
+        """The card's glass text, over its content: each piece shows what's
+        behind the card at that spot, without the card's tint - the desktop
+        through the card's own glass, its picture, or its flat colour."""
+        if not wanted:
+            return
+        covered = layer is not None and layer[1]
+        pane = self._pane if on_glass and not covered else None
+        before = self._pane_from if pane is not None else None
+        fade = self._glass_fade.value if before is not None else 1.0
+        card = self.palette_.card
+
+        def behind(q: QPainter) -> None:
+            q.fillRect(r.adjusted(-MARGIN, -MARGIN, MARGIN, MARGIN), QColor(card))
+            if pane is not None:
+                target = QRectF(r.left(), r.top(), round(r.width()), round(r.height()))
+                if before is not None and fade < 1.0:
+                    self._draw_pane(q, target, before)
+                    q.setOpacity(fade)
+                self._draw_pane(q, target, pane)
+                q.setOpacity(1.0)
+            if layer is not None:
+                self._draw_image_layer(q, r, layer[0])
+
+        # An image is told apart by its cacheKey, not id(): a new one can be
+        # given an old one's address.
+        what = (card, fade, pane and (pane[0], pane[1].cacheKey()),
+                before and before[1].cacheKey(), layer and layer[0].image.cacheKey())
+        opacity = p.opacity()
+        for glass, alpha in wanted:
+            p.setOpacity(opacity * alpha)
+            glass.paint(p, what, behind)
+        p.setOpacity(opacity)
 
     def _shadow(self, r: QRectF, dpr: float) -> QImage:
         """The ambient shadow for a card at ``r``, as an image the size of

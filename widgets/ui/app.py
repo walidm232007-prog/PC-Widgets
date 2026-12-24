@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from ..core import appearance, displays, mark, startup, winapi
+from ..core import appearance, displays, letters, mark, startup, winapi
 from ..core.board import REGISTRY, Board, placement_size
 from ..core.card import MARGIN, RADIUS
 from ..core.palette import ACCENTS, button_fill
@@ -1211,6 +1211,11 @@ class Inspector(QWidget):
         self.fg_note = label("Typed notes stay readable on any background.", 9, tone="faint")
         fg_row.layout().addWidget(self.fg_note)
         self.fg_group.add(fg_row)
+        self.text_style = Segmented([("ink", "Solid"), ("glass", "Glass")])
+        self.text_style.changed.connect(
+            lambda k: self._set("text", "glass" if k == "glass" else None))
+        self.text_row = self.fg_group.add(
+            form_row("Large text", self.text_style))
         lay.addWidget(self.fg_group)
 
         self.photo_title = section_title("Photo")
@@ -1285,8 +1290,10 @@ class Inspector(QWidget):
             self.fill.set_current("solid" if appearance.is_solid(c.config) else "glass")
             self.bg.set_current(c.config.get("bg"))
             self.fg.set_current(c.config.get("fg"))
+            self.text_row.setVisible(letters.available() and c.takes_glass_text())
+            self.text_style.set_current("glass" if c.config.get("text") == "glass" else "ink")
             self.reset.setEnabled(any(c.config.get(k)
-                                      for k in ("bg", "fg", "fill", "image")))
+                                      for k in ("bg", "fg", "fill", "text", "image")))
         img = c.config.get("image")
         self.photo_name.setText(os.path.basename(img) if img else "No photo")
         self.choose.setText("Change…" if img else "Choose…")

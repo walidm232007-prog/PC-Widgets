@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Optional, Tuple
 
+from . import letters
 from .palette import Palette, _mix
 
 # Curated swatches for the menu. Kept small on purpose: a wall of colour is a
@@ -159,6 +160,13 @@ def add_menu(card, menu) -> None:
                  note=("Typed text stays readable automatically"
                        if card.kind == "notes" else ""))
 
+    if letters.available() and card.takes_glass_text():
+        glass = QAction("Glass text", sub, checkable=True)
+        glass.setChecked(card.config.get("text") == "glass")
+        glass.toggled.connect(
+            lambda on: card.set_appearance("text", "glass" if on else None))
+        sub.addAction(glass)
+
     if getattr(card, "allow_image", False):
         sub.addSeparator()
         pick = QAction("Background image…", sub)
@@ -175,7 +183,7 @@ def add_menu(card, menu) -> None:
     sub.addSeparator()
     reset = QAction("Reset appearance", sub)
     reset.setEnabled(bool(card.config.get("bg") or card.config.get("fg")
-                          or card.config.get("fill")
+                          or card.config.get("fill") or card.config.get("text")
                           or card.config.get("image")))
     reset.triggered.connect(card.reset_appearance)
     sub.addAction(reset)

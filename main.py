@@ -190,6 +190,7 @@ def selftest() -> int:
     _check_agent_bus()
     _check_tile_names()
     _check_appearance()
+    _check_glass_text()
     _check_layout_mirror()
     _check_displays()
     _check_presets()
@@ -692,6 +693,157 @@ def _check_appearance() -> None:
     clock.deleteLater()
     print("  appearance: palette override, readable defaults, Notes contrast, "
           "Stocks clash guard, clock image + reset, time weight/italic/width")
+
+
+def _check_glass_text() -> None:
+    """Large text as glass: off unless picked, set where the plain text would
+    be, showing what's behind the card as it changes, and readable from a black
+    desktop to a white one in both themes."""
+    import time as _t
+
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from widgets.core import letters
+    from widgets.core.board import REGISTRY
+    from widgets.core.glass import GlassBackdrop
+    from widgets.core.palette import build
+
+    if not letters.available():
+        print("  glass text: no numpy, so text stays plain (skipped)")
+        return
+    import numpy as np
+
+    def desk(value, g=None):
+        g = g or GlassBackdrop()
+        g.clear = np.full((3, 400, 600), value, np.uint8)
+        g.clear_origin, g.generation = (0, 0), g.generation + 1
+        return g
+
+    def make(kind, size, config, g=None, theme="dark"):
+        card = REGISTRY[kind](build(theme, "blue"), size, config)
+        card.glass = g
+        card.move(300, 200)
+        if kind == "system":
+            card.cpu = 37.0
+        return card
+
+    def shot(card, over="keep"):
+        img = QImage(card.size(), QImage.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        p = QPainter(img)
+        card.paint_card(p, over=over)
+        p.end()
+        return np.frombuffer(img.constBits(), np.uint8).reshape(
+            img.height(), img.width(), 4).astype(np.int32)
+
+    # Which cards offer it, and that a card nobody touched has none.
+    takes = {k for k, cls in REGISTRY.items()
+             if any(make(k, s, {}).takes_glass_text() for s in cls.supported_sizes)}
+    assert takes == {"clock", "system", "disk", "outlook", "calendar"}, takes
+    for face, size, want in (("digital", "small", True), ("dial", "small", False),
+                             ("classic", "small", False), ("classic", "medium", True),
+                             ("flip", "medium", False)):
+        card = make("clock", size, {"faces": {size: face}, "text": "glass"})
+        assert card.glass_text is want, f"clock {size} {face}"
+    card = make("system", "small", {}, desk(90))
+    shot(card)
+    assert not card.glass_text and not card._letters
+
+    # Glass letters stand where the plain ones did.
+    f = card.font(34)
+    img = QImage(300, 120, QImage.Format_ARGB32)
+    boxes = []
+    for glassy in (False, True):
+        img.fill(0)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        area = QRectF(20, 20, 200, 60)
+        if glassy:
+            p.fillPath(card.text_shape(p, area, "37%", f, Qt.AlignLeft | Qt.AlignVCenter),
+                       Qt.white)
+        else:
+            p.setFont(f)
+            p.setPen(Qt.white)
+            p.drawText(area, Qt.AlignLeft | Qt.AlignVCenter, "37%")
+        p.end()
+        a = np.frombuffer(img.constBits(), np.uint8).reshape(120, 300, 4)[..., 3] > 127
+        ys, xs = np.nonzero(a)
+        boxes.append((xs.min(), ys.min(), xs.max(), ys.max()))
+    off = max(abs(int(a) - int(b)) for a, b in zip(*boxes))
+    assert off <= 1, f"glass text stands {off} px from the plain text: {boxes}"
+
+    # New glass behind the card reaches the letters without the content being
+    # drawn again; the same glass again uses the letters already made.
+    g = desk(40)
+    card = make("system", "small", {"text": "glass"}, g)
+    before = shot(card)
+    item = card._letters[0][0]
+    drawn = []
+    content = card.paint_content
+    card.paint_content = lambda *a: (drawn.append(1), content(*a))
+    kept = item._made[1]
+    shot(card, "reuse")
+    assert card._letters[0][0]._made[1] is kept, "letters made again for the same glass"
+    desk(200, g)
+    card._pane_at = None                        # switch, as live glass does: no fade
+    after = shot(card, "reuse")
+    assert not drawn, "new glass drew the content again"
+    core = np.zeros((item.h, item.w), bool)
+    core.reshape(-1)[item.inside] = item.add[:, 3] == 255 * 256
+    ys, xs = np.nonzero(core)
+    ys, xs = ys + item.y, xs + item.x
+    change = np.median(after[ys, xs, :3] - before[ys, xs, :3])
+    assert change > 60, f"the letters didn't follow the desktop ({change})"
+
+    # Readable: the middle of the letters against the card beside them. White
+    # on a white desktop is the plain text's own worst case, so glass is held
+    # to nearly what plain text manages there and to 3:1 everywhere else.
+    worst = 99.0
+    for theme in ("dark", "light"):
+        for value in range(0, 256, 51):
+            card = make("system", "small", {"text": "glass"}, desk(value), theme)
+            a = shot(card)
+            item = card._letters[0][0]
+            core = np.zeros((item.h, item.w), bool)
+            core.reshape(-1)[item.inside] = item.add[:, 3] == 255 * 256
+            ys, xs = np.nonzero(core)
+            letter = np.median(a[ys + item.y, xs + item.x, :3], axis=0)[::-1]
+            beside = a[int(card.height() * 0.62), card.width() // 2, :3][::-1]
+            got = letters.contrast(letter, beside)
+            ink = QColor(card.palette_.text)
+            plain = letters.contrast((ink.red(), ink.green(), ink.blue()), beside)
+            assert got >= min(3.0, plain * 0.9), (
+                f"{theme}, desktop {value}: glass text is {got:.2f}:1 (plain {plain:.2f}:1)")
+            worst = min(worst, got)
+    for bg in ("#1f3a5f", "#e9e2d4", "#8a8a8a", "#ffffff", "#000000"):
+        card = make("system", "small", {"text": "glass", "fill": "solid", "bg": bg})
+        shot(card)
+        flat, ink = QColor(bg), QColor(card.palette_.text)
+        need = min(letters.CONTRAST, 0.8 * letters.contrast(
+            (ink.red(), ink.green(), ink.blue()), (flat.red(), flat.green(), flat.blue())))
+        w = letters.WASH_BOTTOM + letters.wash_on(flat, ink)
+        mixed = [b + (t - b) * w for b, t in zip((flat.red(), flat.green(), flat.blue()),
+                                                 (ink.red(), ink.green(), ink.blue()))]
+        assert letters.contrast(mixed, (flat.red(), flat.green(), flat.blue())) >= need, bg
+
+    # A new frame's letters have to fit in live glass's frames.
+    card = make("clock", "medium", {"text": "glass"}, g)
+    shot(card)
+    item, img = card._letters[0][0], None
+    img = QImage(item.w, item.h, QImage.Format_RGB32)
+    img.fill(QColor("#345678"))
+    costs = []
+    for _ in range(15):
+        t0 = _t.perf_counter()
+        item.made(img)
+        costs.append((_t.perf_counter() - t0) * 1000.0)
+    ms = sorted(costs)[len(costs) // 2]
+    assert ms < 6.0, f"the clock's glass letters take {ms:.1f} ms a frame"
+
+    card.reset_appearance()
+    assert "text" not in card.config and not card.glass_text
+    print(f"  glass text: {len(takes)} cards offer it, in place within {off} px, follows the "
+          f"desktop, never under {worst:.1f}:1, {ms:.2f} ms a frame")
 
 
 @contextlib.contextmanager
