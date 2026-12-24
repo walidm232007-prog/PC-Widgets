@@ -918,6 +918,9 @@ def _check_photo_clock() -> None:
         # a 3 could be a 0, 8 or 9, and a 7 is still a 7 with its foot hidden.
         middle = make("medium", outline((0, 95, 696, 150)))
         assert middle.time_in_front("3:33")
+        # Its top and foot showing, a 3 passes for a 0 at a glance.
+        car = make("medium", outline((0, 140, 696, 110)))
+        assert car.time_in_front("3:17") and not car.time_in_front("7:17")
         foot_only = make("medium", outline((0, 230, 696, 106)))
         assert not foot_only.time_in_front("7:17")
 

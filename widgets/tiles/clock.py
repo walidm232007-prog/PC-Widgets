@@ -55,7 +55,7 @@ STRETCHES = {
 # The time can be told while at least this much of each figure shows, and this
 # much of what sets it apart from any other figure; otherwise it moves in front.
 LEAST_SEEN = 0.12
-LEAST_APART = 0.20
+LEAST_APART = 0.27
 # In front, the figures are this much fainter where they cross the subject, so
 # the photo keeps its depth.
 VEILED = 0.42
