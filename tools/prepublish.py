@@ -77,6 +77,7 @@ REDISTRIBUTED = [
     ("vendor/pyaudiowpatch/", "vendor/pyaudiowpatch-*.dist-info/licenses/APACHE-2.0.txt"),
     ("vendor/pyaudiowpatch/", "vendor/pyaudiowpatch-*.dist-info/licenses/PORTAUDIO-LICENSE.txt"),
     ("vendor/typing_extensions.py", "vendor/typing_extensions-*.dist-info/licenses/LICENSE"),
+    ("assets/cutout/u2netp.onnx", "assets/cutout/LICENSE-U-2-Net.txt"),
     ("packaging/pc-widgets.spec", "packaging/licenses/LGPL-3.0.txt"),
     ("packaging/pc-widgets.spec", "packaging/licenses/GPL-3.0.txt"),
 ]

@@ -191,6 +191,7 @@ def selftest() -> int:
     _check_tile_names()
     _check_appearance()
     _check_glass_text()
+    _check_photo_clock()
     _check_layout_mirror()
     _check_displays()
     _check_presets()
@@ -857,6 +858,169 @@ def _check_glass_text() -> None:
     assert "text" not in card.config and not card.glass_text
     print(f"  glass text: {len(takes)} cards offer it, in place within {off} px, follows the "
           f"desktop, never under {worst:.1f}:1, {ms:.2f} ms a frame")
+
+
+def _check_photo_clock() -> None:
+    """The clock's Photo face: the subject stands in front of the time until
+    it hides too much, the time then shows through it, and without a photo, a
+    subject or Windows' network runner there is still a clock to read."""
+    import tempfile
+    import time as _t
+
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+    from widgets.core import cutout, letters
+    from widgets.core.board import REGISTRY
+    from widgets.core.palette import build
+
+    if not letters.available():
+        print("  photo clock: no numpy (skipped)")
+        return
+    import numpy as np
+
+    Clock, pal = REGISTRY["clock"], build("dark", "blue")
+    folder = tempfile.TemporaryDirectory()
+    path = os.path.join(folder.name, "photo.png")
+    photo = QImage(696, 336, QImage.Format_RGB32)
+    photo.fill(QColor("#305070"))
+    photo.save(path)
+    found = cutout.finder()
+
+    def outline(*rects):
+        img = QImage(696, 336, QImage.Format_Alpha8)
+        img.fill(0)
+        q = QPainter(img)
+        for r in rects:
+            q.fillRect(QRectF(*r), Qt.black)
+        q.end()
+        return img
+
+    def make(size, subject=None, hhmm="3:17", **config):
+        card = Clock(pal, size, dict({"faces": {size: "photo"}, "image": path}, **config))
+        found._kept[(path, os.path.getmtime(path))] = subject
+        card._shown = ("", hhmm, "PM")
+        return card
+
+    def shot(card):
+        img = QImage(card.size(), QImage.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        p = QPainter(img)
+        card.paint_card(p, over="keep")
+        p.end()
+        return np.frombuffer(img.constBits(), np.uint8).reshape(
+            img.height(), img.width(), 4).astype(int)
+
+    try:
+        # Both sizes offer it; every figure fills the card's height.
+        for size in ("small", "medium"):
+            card = make(size)
+            assert card.face == "photo" and card.glass_text and not card.takes_glass_text()
+            for hhmm in ("3:17", "12:58", "10:46", "9:20"):
+                whole, each, _scale, box = card._tall(hhmm)
+                assert len(each) == len(hhmm) - 1
+                b = whole.boundingRect()
+                assert card.card_rect().contains(b), f"{size} {hhmm} runs off the card"
+                for ch, f in zip(hhmm.replace(":", ""), each):
+                    f = f.boundingRect()
+                    assert abs(f.top() - box.top()) < 0.6 and abs(f.height() - box.height()) < 0.6, (
+                        f"{size}: {ch} isn't stretched to the card: {f}")
+
+        # A subject over the foot of the figures stands in front of them; one
+        # over nearly all of them lets the time through.
+        plain = shot(make("medium"))
+        low = make("medium", outline((0, 270, 696, 66)))
+        assert not low.time_in_front("3:17")
+        a = shot(low)
+        whole = low._tall("3:17")[0]
+        ys, xs = np.mgrid[24:low.height() - 24, 24:low.width() - 24]
+        inside = np.array([[whole.contains(QPointF(x + 0.5, y + 0.5)) for x in xs[0]]
+                           for y in ys[:, 0]])
+        foot = inside & (ys > 18 + 140) & (ys < 18 + 146)
+        head = inside & (ys > 30) & (ys < 90)
+        assert foot.sum() > 60
+        off = (xs[0, 0] + 4, 18 + 143)                      # the photo beside the figures
+        bare = a[off[1], off[0], :3]
+        assert abs(a[24:-24, 24:-24][foot][:, :3] - bare).max() <= 6, "the time shows through the subject"
+        assert (a[24:-24, 24:-24][head][:, :3] == plain[24:-24, 24:-24][head][:, :3]).all(), (
+            "the time changed where there is no subject")
+        most = make("medium", outline((0, 20, 696, 300)))
+        assert most.time_in_front("3:17") and most.time_in_front("10:09")
+        b = shot(most)
+        lit = np.median(b[24:-24, 24:-24][foot][:, 2]) - bare[2]
+        full = np.median(plain[24:-24, 24:-24][foot][:, 2]) - bare[2]
+        assert 0.35 * full < lit < 0.8 * full, f"in front, the time is {lit} of {full}"
+
+        # What counts is whether a figure can be told: with its middle hidden
+        # a 3 could be a 0, 8 or 9, and a 7 is still a 7 with its foot hidden.
+        middle = make("medium", outline((0, 95, 696, 150)))
+        assert middle.time_in_front("3:33")
+        foot_only = make("medium", outline((0, 230, 696, 106)))
+        assert not foot_only.time_in_front("7:17")
+
+        # A bright photo is shaded for white figures, a dark one hardly.
+        shades = []
+        for colour in ("#ffffff", "#202020"):
+            photo.fill(QColor(colour))
+            photo.save(path)
+            os.utime(path, (1_600_000_000 + len(shades), 1_600_000_000 + len(shades)))
+            card = make("medium")
+            shot(card)
+            shades.append(card._shade_kept[1])
+        assert shades[0] > 0.35 and shades[1] < 0.1, shades
+
+        # No photo yet: the time on the card's own glass, and it asks for one.
+        card = Clock(pal, "small", {"faces": {"small": "photo"}})
+        assert card.needs_photo and card._subject() is None
+        shot(card)
+
+        # Every other face is untouched, and turning a face doesn't look.
+        assert not Clock(pal, "medium", {"image": path}).glass_text
+        assert Clock(pal, "medium", {"image": path})._subject() is None
+
+        # The real thing, where Windows can run it: a red ball on a lawn.
+        said = "Windows here can't run the network, so no cut-out"
+        if cutout.available():
+            scene = QImage(640, 480, QImage.Format_RGB32)
+            q = QPainter(scene)
+            q.setRenderHint(QPainter.Antialiasing, True)
+            q.fillRect(0, 0, 640, 480, QColor("#9cc4e4"))
+            q.fillRect(0, 300, 640, 180, QColor("#5f8f4a"))
+            q.setPen(Qt.NoPen)
+            q.setBrush(QColor("#c8281e"))
+            q.drawEllipse(220, 150, 220, 220)
+            q.end()
+            try:
+                network = cutout._Network()
+            except OSError as exc:
+                network = None
+                said += f" ({exc})"
+            if network is not None:
+                network.close()
+                ball = os.path.join(folder.name, "ball.png")
+                scene.save(ball)
+                got = []
+                found.ready.connect(got.append)
+                t0 = _t.perf_counter()
+                assert found.subject(ball, scene) is None       # not on this thread
+                while ball not in got and _t.perf_counter() - t0 < 20:
+                    QApplication.processEvents()
+                    _t.sleep(0.005)
+                took = _t.perf_counter() - t0
+                found.ready.disconnect(got.append)
+                img = found.subject(ball, scene)
+                assert img is not None, "no subject found in a photo of a ball"
+                raw = np.frombuffer(img.constBits(), np.uint8).reshape(
+                    img.height(), img.bytesPerLine())[:, :img.width()] > 127
+                yy, xx = np.mgrid[0:480, 0:640]
+                want = (xx - 330) ** 2 + (yy - 260) ** 2 < 110 ** 2
+                match = (raw & want).sum() / (raw | want).sum()
+                assert match > 0.9, f"the ball was cut out {match:.0%} right"
+                said = f"Windows cut a ball out {match:.0%} right in {took:.2f} s"
+    finally:
+        folder.cleanup()
+    print(f"  photo clock: figures fill both sizes, the subject stands in front until they "
+          f"can't be told and then lets them through; {said}")
 
 
 @contextlib.contextmanager

@@ -175,6 +175,25 @@ is too thin to see through. The picture inside the letters is always mixed with
 the text colour, enough to stay readable on any wallpaper, and more over a photo
 or on a light card (`widgets/core/letters.py`).
 
+## Photo clock
+
+The clock's **Photo** face, small and medium, sets the time in tall glass figures
+across a photo, with whatever the photo is of standing in front of them.
+Right-click the clock → **Face → Photo** and choose a picture; **Move or zoom
+photo…** places it.
+
+- *Finding the subject.* A 4.6 MB neural network (U²-Netp) picks it out, on your
+  PC: the photo goes nowhere. It takes about half a second, once for each photo.
+  Windows' own `onnxruntime.dll` runs it. Where Windows has none, or the photo
+  isn't of any one thing, the time is drawn on the photo.
+- *Staying readable.* At each minute the clock checks that every figure can still
+  be told from the others it might be. When the subject hides too much, the time
+  comes through in front of it, fainter where the two cross.
+- *Bright photos* are shaded, evenly and only as far as white figures need.
+
+The parts are `widgets/core/cutout.py` and the Photo section of
+`widgets/tiles/clock.py`.
+
 ## Background photos
 
 Every widget except Now Playing can have a photo behind it — **Choose photo…**
@@ -282,7 +301,7 @@ at runtime with `QPainter` — there are no image assets.
 
 | widget | sizes | what it shows |
 |---|---|---|
-| **Clock** | S, M | analog face; big digital readout with seconds at medium |
+| **Clock** | S, M | analog face; big digital readout with seconds at medium; a photo with the time behind its subject |
 | **Weather** | S, M, L | conditions now; faces for the hours and days ahead, next-hour rain, sunrise and sunset |
 | **Stocks** | S, M, L | 1 / 3 / 6 symbols with intraday sparklines and change pills |
 | **System** | S, M | live CPU with a sparkline, RAM used/total, uptime |

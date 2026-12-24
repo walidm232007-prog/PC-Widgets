@@ -126,6 +126,7 @@ NOTICES = {
     "licenses/fonts/Geist/LICENSE.txt": os.path.join(ROOT, "fonts", "LICENSE-Geist.txt"),
     "licenses/fonts/AlbertSans/LICENSE.txt": os.path.join(ROOT, "fonts", "LICENSE-AlbertSans.txt"),
     "licenses/fonts/PublicSans/LICENSE.txt": os.path.join(ROOT, "fonts", "LICENSE-PublicSans.txt"),
+    "licenses/U-2-Net/LICENSE.txt": os.path.join(ROOT, "assets", "cutout", "LICENSE-U-2-Net.txt"),
     "licenses/weather-photos/CREDITS.md": os.path.join(ROOT, "assets", "weather", "CREDITS.md"),
 }
 # numpy's covers the OpenBLAS, LAPACK and GCC runtime inside numpy.libs too;

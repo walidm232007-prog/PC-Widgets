@@ -654,15 +654,19 @@ class WidgetCard(QWidget):
                            piece.image.height() / dev), piece.image)
 
         vis = QRectF(r.left() + vx, r.top() + vy, vw, vh)
+        p.setBrush(self.photo_scrim(vis, piece))
+        p.setPen(Qt.NoPen)
+        p.drawRect(vis)
+        p.restore()
+
+    def photo_scrim(self, vis: QRectF, piece) -> QBrush:
+        """The shade over the visible part of the card's picture."""
         scrim = QLinearGradient(vis.left(), vis.top(), vis.left(), vis.bottom())
         scrim.setColorAt(0.0, QColor(0, 0, 0, 105))
         scrim.setColorAt(0.32, QColor(0, 0, 0, 24))
         scrim.setColorAt(0.7, QColor(0, 0, 0, 24))
         scrim.setColorAt(1.0, QColor(0, 0, 0, 120))
-        p.setBrush(QBrush(scrim))
-        p.setPen(Qt.NoPen)
-        p.drawRect(vis)
-        p.restore()
+        return QBrush(scrim)
 
     def _paint_image_bg(self, p: QPainter, r: QRectF, path=None) -> bool:
         """Draw the chosen picture as the card background. Returns whether it did."""
