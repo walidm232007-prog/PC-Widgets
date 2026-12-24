@@ -1322,7 +1322,8 @@ class GlassBackdrop:
         return planes, (virtual[0], virtual[1])
 
     def bend(self, sx: int, sy: int, w: int, h: int, radius: float,
-             step: Optional[int] = None) -> Optional[QImage]:
+             step: Optional[int] = None,
+             part: Optional[Tuple[int, int]] = None) -> Optional[QImage]:
         """The pane at ``sx, sy`` on the virtual screen seen through liquid
         glass (see lens.py), worked out on a ``step`` px grid (lens.STEP if
         None), or None while there is no clear copy to bend.
@@ -1333,7 +1334,8 @@ class GlassBackdrop:
         w, h = int(round(w)), int(round(h))
         with self._lock:
             planes, origin = self.clear, self.clear_origin
-            ahead = self._ahead.get((int(sx), int(sy), w, h, float(radius))) if step is None else None
+            ahead = self._ahead.get((int(sx), int(sy), w, h, float(radius))) \
+                if step is None and part is None else None
         if ahead is not None:
             return ahead                       # bent already, by live glass's thread
         if planes is None:
@@ -1342,7 +1344,7 @@ class GlassBackdrop:
         step = int(step or lens.STEP)
         lens.field(w, h, radius, step)
         started = time.perf_counter()
-        img = lens.bend(planes, CLEAR_SCALE, origin, int(sx), int(sy), w, h, radius, step)
+        img = lens.bend(planes, CLEAR_SCALE, origin, int(sx), int(sy), w, h, radius, step, part)
         self.last_bend_ms = (time.perf_counter() - started) * 1000.0
         return img
 
