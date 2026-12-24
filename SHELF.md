@@ -45,7 +45,7 @@ answered with Move.
 
 ## The island
 
-Sizes are at 100% scale. The window is 560 x 200, fixed, at the top centre of
+Sizes are at 100% scale. The window is 560 x 220, fixed, at the top centre of
 the main display. The island is drawn inside it, and the rest is see-through
 and lets the mouse through. Growing and shrinking happen in the paint, not by
 resizing the window, which stutters.
@@ -83,6 +83,12 @@ that notices the game has gone.
 because the top of the screen is where tabs and title bars are. It doesn't open
 in the 1.2 s after a drop, so the pill coming down under a pointer that just
 let go doesn't spring open.
+
+**Taking the mouse.** The window is solid only while a drag is being caught
+and while the pointer is inside the open Shelf. The small pill never is, so its
+hover is read from the pointer's position rather than from mouse events. When
+the button is let go over the island it stays solid for 0.15 s more, because
+the drop itself arrives from the other program a moment after.
 
 ## Noticing a drag without eating clicks
 
@@ -152,7 +158,7 @@ from the big preview that opens when a result is clicked.
 
 - **M1 (done):** the drag watcher and a stand-alone test app,
   `tools/shelf_drag_test.py`, tried on a real desk.
-- **M2:** this island in the board. Every state above, the list kept across
+- **M2 (done):** this island in the board. Every state above, the list kept across
   restarts, its own drop target, browser pictures and temp files copied, the
   switch in Settings and the tray. Dragging a file out copies it, and the Shelf
   keeps it.

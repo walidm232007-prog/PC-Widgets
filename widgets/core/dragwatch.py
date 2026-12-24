@@ -183,6 +183,7 @@ class DragWatch(QObject):
     armed = Signal()
     disarmed = Signal()
     paused = Signal(bool)
+    polled = Signal(bool, QPoint)  # every look: a button held, and the pointer
     note = Signal(str)            # what happened and why, for the test log
 
     def __init__(self, zone: Callable[[], QRect], parent: Optional[QObject] = None,
@@ -216,7 +217,9 @@ class DragWatch(QObject):
             self._since_check = 0
             self.set_paused(self._fullscreen())
         if not self.is_paused:
-            self.step(buttons_held(), QCursor.pos())
+            held, pos = buttons_held(), QCursor.pos()
+            self.step(held, pos)
+            self.polled.emit(held, pos)
 
     def _pace(self, ms: int) -> None:
         if self._timer.isActive() and self._timer.interval() != ms:
@@ -234,6 +237,13 @@ class DragWatch(QObject):
         self.paused.emit(on)
         self.note.emit("paused: a full-screen app is in front of the main display"
                        if on else "watching again")
+
+    def stand_down(self, again: bool = False) -> None:
+        """The catcher's owner has taken it down with the button still held:
+        the drag isn't for it. It stays down until the button is let go, or
+        with ``again`` until the drag comes back to the edge."""
+        if self.state == ARMED:
+            self.state = HELD if again else LET_THROUGH
 
     def _release(self) -> None:
         was_armed = self.state == ARMED

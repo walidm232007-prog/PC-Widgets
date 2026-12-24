@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
 os.environ["PCWIDGETS_NO_AUDIO"] = "1"
 os.environ["PCWIDGETS_NO_LIVE_WALLPAPER"] = "1"   # boards keep to the wallpaper files
+os.environ["PCWIDGETS_NO_SHELF"] = "1"            # nor watch the real mouse for the Shelf
 
 from PySide6.QtCore import QFileInfo, QObject, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
