@@ -149,7 +149,8 @@ The clock's digital faces, System, Storage, the Agenda and the small Calendar ca
 set their largest text in glass: **Text → Large text → Glass** in the app, or
 right-click → Appearance → Glass text. The letters show what's behind the card,
 without the card's tint, bent along their edges and lit from the top left. They
-follow a live wallpaper as the card's own glass does.
+follow a live wallpaper as the card's own glass does. Storage's ring turns to
+glass with its number, and keeps its colour.
 
 It's per widget and off until picked. Only large text changes, since small type
 is too thin to see through. The picture inside the letters is always mixed with

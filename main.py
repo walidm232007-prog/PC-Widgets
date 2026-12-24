@@ -789,6 +789,19 @@ def _check_glass_text() -> None:
                                                  (ink.red(), ink.green(), ink.blue()))]
         assert letters.contrast(mixed, (flat.red(), flat.green(), flat.blue())) >= need, bg
 
+    # Storage's ring is glass with its number: a clear track, the used part
+    # still plainly in the colour that says how full the drive is.
+    card = make("disk", "small", {"text": "glass"}, desk(40))
+    card.info = type("Info", (), dict(letter="C", percent=80.0, used_gb=80.0, total_gb=100.0))()
+    a = shot(card)
+    assert len(card._letters) == 3, "Storage's track, ring and number aren't all glass"
+    cx = card.width() // 2
+    cy = int(card.card_rect().top() + 18 + 18 + 32)
+    used, empty = a[cy, cx + 28, :3][::-1], a[cy - 18, cx - 21, :3][::-1]
+    warn = QColor(card.palette_.warn)
+    assert used[0] - used[2] > 0.5 * (warn.red() - warn.blue()), f"the ring lost its amber: {used}"
+    assert abs(int(empty[0]) - int(empty[2])) < 30, f"the empty track is coloured: {empty}"
+
     # A new frame's letters have to fit in live glass's frames.
     card = make("clock", "medium", {"text": "glass"}, g)
     shot(card)
