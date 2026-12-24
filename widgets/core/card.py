@@ -941,11 +941,13 @@ class WidgetCard(QWidget):
                 and self.takes_glass_text())
 
     def figure(self, p: QPainter, path: QPainterPath, colour: str,
-               alpha: float = 1.0) -> None:
+               alpha: float = 1.0, wash: Optional[float] = None) -> None:
         """Set a shape in the text's colour - or in glass, when the card's
         text is glass. Glass shows what's behind the card, which may change
         many times a second, so only its shadow is drawn here, with the
-        content; paint_card draws the letters themselves over it."""
+        content; paint_card draws the letters themselves over it. ``wash`` is
+        how much more of the colour than usual the glass takes, worked out
+        from the card's background if not given."""
         if not self.glass_text:
             p.save()
             p.setOpacity(p.opacity() * alpha)
@@ -958,15 +960,15 @@ class WidgetCard(QWidget):
         n = path.elementCount()
         flat = self.palette_.card if self.solid_bg and not self._covered else ""
         key = (n, hash(tuple((path.elementAt(i).x, path.elementAt(i).y) for i in range(n))),
-               b.x(), b.y(), b.width(), b.height(), colour, flat, self._covered,
+               b.x(), b.y(), b.width(), b.height(), colour, flat, self._covered, wash,
                p.device().devicePixelRatioF(), t.m11(), t.m12(), t.dx(), t.dy())
         glass = self._letters_kept.pop(key, None)
         if glass is None:
-            extra = letters.wash_on(QColor(flat), QColor(colour)) if flat else (
+            extra = wash if wash is not None else letters.wash_on(QColor(flat), QColor(colour)) if flat else (
                 letters.PHOTO_WASH if self._covered else 0.0)
             glass = letters.Glass(path, QColor(colour), p, extra)
         self._letters_kept[key] = glass             # most recent last
-        while len(self._letters_kept) > 4:
+        while len(self._letters_kept) > 6:
             self._letters_kept.pop(next(iter(self._letters_kept)))
         self._letters.append((glass, alpha))
         p.save()

@@ -22,7 +22,7 @@ import math
 from typing import Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QTransform
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPainterPathStroker, QTransform
 
 try:
     import numpy as np
@@ -41,6 +41,14 @@ WASH_MOST = 0.92
 DARK_WASH = 0.20
 DARK_SHINE = 0.45
 DARK_SHADE = 0.35
+# A gauge's glass: the empty track barely tinted, the filled part well over
+# half its colour, since the colour is what it says.
+TRACK_WASH = -0.26
+FILL_WASH = 0.34
+# Figures under this many px tall, Storage's percentage, take more as well:
+# type that small needs more contrast to read.
+SMALL_HEIGHT = 15.0
+SMALL_WASH = 0.20
 # And more of it over a photo, where no tint sets the letters off.
 PHOTO_WASH = 0.24
 # Large text's contrast, on a card of one flat colour, where it can be known.
@@ -112,8 +120,10 @@ class Glass:
         dark = luminance((colour.red(), colour.green(), colour.blue())) < 0.18
         shine = SHINE * (DARK_SHINE if dark else 1.0) * (0.4 + 0.6 * small)
         shade = SHADE * (DARK_SHADE if dark else 1.0)
-        if dark:
+        if dark and extra >= 0.0:            # a gauge's empty track stays clear
             extra = max(extra, DARK_WASH)
+        if path.boundingRect().height() < SMALL_HEIGHT:
+            extra += SMALL_WASH
         self.x, self.y = math.floor(b.left()) - pad, math.floor(b.top()) - pad
         self.w = max(1, math.ceil(b.right()) + pad - self.x)
         self.h = max(1, math.ceil(b.bottom()) + pad - self.y)
@@ -219,6 +229,25 @@ class Glass:
         if kept is None or what is None or kept[0] != what:
             kept = self._made = (what, self.made(self.picture(p.worldTransform(), draw)))
         self.lay(p, kept[1])
+
+
+def band(rect: QRectF, width: float, frac: float) -> QPainterPath:
+    """A gauge's ring as a shape: ``frac`` of a turn round ``rect`` from the
+    top, clockwise, ``width`` across, with round ends unless it's whole."""
+    line = QPainterPath()
+    if frac >= 1.0:
+        line.addEllipse(rect)
+    else:
+        line.arcMoveTo(rect, 90.0)
+        line.arcTo(rect, 90.0, -360.0 * max(0.0, frac))
+    pen = QPainterPathStroker()
+    pen.setWidth(width)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setCurveThreshold(0.05)
+    path = pen.createStroke(line)
+    # A whole ring keeps its hole; an arc's stroke may cross itself.
+    path.setFillRule(Qt.OddEvenFill if frac >= 1.0 else Qt.WindingFill)
+    return path
 
 
 def outline(f, text: str, at: QPointF) -> QPainterPath:

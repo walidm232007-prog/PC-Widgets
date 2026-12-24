@@ -13,7 +13,7 @@ from typing import Deque
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainterPath, QPen
 
-from ..core import winapi
+from ..core import letters, winapi
 from ..core.card import WidgetCard
 
 
@@ -188,6 +188,17 @@ class DiskWidget(WidgetCard):
         width = 8.0
         inner = rect.adjusted(width / 2, width / 2, -width / 2, -width / 2)
 
+        if self.glass_text:
+            # The ring is glass too: a clear track, and the used part in its
+            # colour, so amber and red still say what they say.
+            self.figure(p, letters.band(inner, width, 1.0), pal.text,
+                        wash=letters.TRACK_WASH)
+            self.figure(p, letters.band(inner, width, min(0.999, frac)), colour,
+                        wash=letters.FILL_WASH)
+            self.big_text(p, rect, f"{frac * 100:.0f}%", 13, pal.text, QFont.Bold,
+                          Qt.AlignCenter)
+            return
+
         track = QColor(pal.text_faint)
         track.setAlpha(52)
         p.setBrush(Qt.NoBrush)
@@ -197,11 +208,5 @@ class DiskWidget(WidgetCard):
         p.setPen(QPen(QColor(colour), width, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(inner, 90 * 16, -int(360 * 16 * max(0.0, min(1.0, frac))))
 
-        s = f"{frac * 100:.0f}%"
-        if self.glass_text:
-            # As large as the ring leaves room for: at 13 points there'd be
-            # nothing of the letters to see through.
-            size = 17.0 if len(s) < 4 else 14.0
-            self.big_text(p, rect, s, size, pal.text, QFont.Bold, Qt.AlignCenter)
-            return
-        self.text(p, rect, s, 13, pal.text, QFont.DemiBold, align=Qt.AlignCenter)
+        self.text(p, rect, f"{frac * 100:.0f}%", 13, pal.text, QFont.DemiBold,
+                  align=Qt.AlignCenter)
