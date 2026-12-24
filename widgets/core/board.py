@@ -32,7 +32,7 @@ from .card import MARGIN, RADIUS, WidgetCard, card_size
 from .displays import Anchor, Display
 from .glass import FROSTS, GlassBackdrop
 from .palette import Palette, build as build_palette
-from .store import BoardState, Placement, Preset, save   # noqa: F401 (BoardState: fields())
+from .store import BoardState, Placement, Preset, report, save   # noqa: F401 (BoardState: fields())
 
 # --------------------------------------------------------------------------- #
 #  Registry
@@ -110,6 +110,7 @@ class Board(QObject):
         self._holding = 0               # mid-way through a change of many cards
         self._closed = False
         self.dock = None
+        self.island = None              # the Shelf (ui/island.py), while it is on
 
         # The monitors, as of the last look; every card is placed against
         # these. Plugging one in or out arrives as a burst of changes - a screen
@@ -214,6 +215,23 @@ class Board(QObject):
         from ..ui.dock import GlassDock
         if self.dock is None:
             self.dock = GlassDock(self)
+        self._sync_island()
+
+    def _sync_island(self) -> None:
+        """The Shelf's island, there when the setting says so and gone when it
+        doesn't. A failure in it is written down and costs the Shelf, never
+        the board."""
+        try:
+            if not self.state.shelf_enabled:
+                island, self.island = self.island, None
+                if island is not None:
+                    island.shutdown()
+            elif self.island is None and not self._closed \
+                    and not os.environ.get("PCWIDGETS_NO_SHELF"):
+                from ..ui.island import Island
+                self.island = Island(self)
+        except Exception as exc:
+            report(f"the Shelf's island failed: {exc!r}")
 
     def _make(self, pl: Placement) -> Optional[WidgetCard]:
         """A card for a placement, set up but not yet placed or shown."""
@@ -933,6 +951,14 @@ class Board(QObject):
         self.persist()
         self.prefs_changed.emit()
 
+    def set_shelf(self, on: bool) -> None:
+        """The Shelf on or off. Off, the island goes and the mouse is no longer
+        watched; what was on it is kept for when it comes back."""
+        self.state.shelf_enabled = bool(on)
+        self._sync_island()
+        self.persist()
+        self.prefs_changed.emit()
+
     def set_theme(self, theme: str) -> None:
         self.state.theme = theme
         self.palette = build_palette(theme, self.state.accent)
@@ -1138,6 +1164,12 @@ class Board(QObject):
     def close_all(self) -> None:
         if self.dock is not None:
             self.dock.shutdown()
+        island, self.island = self.island, None
+        if island is not None:
+            try:
+                island.shutdown()
+            except Exception as exc:        # it mustn't cost the final save below
+                report(f"the Shelf's island failed to close: {exc!r}")
         self._park.stop()
         self._glass_timer.stop()
         self._live_timer.stop()

@@ -241,6 +241,11 @@ class WidgetTray(QSystemTrayIcon):
         snap.toggled.connect(self.board.set_snap)
         m.addAction(snap)
 
+        shelf = QAction("Shelf", m, checkable=True)
+        shelf.setChecked(self.board.state.shelf_enabled)
+        shelf.toggled.connect(self.board.set_shelf)
+        m.addAction(shelf)
+
         lock = QAction("Lock positions", m, checkable=True)
         lock.setChecked(self.board.state.locked)
         lock.toggled.connect(self.board.set_locked)

@@ -59,6 +59,9 @@ def selftest() -> int:
     # Nor fetch the news or a calendar: a Headlines or Due soon card added by
     # a check would reach out to its feeds. Their samples bring their own.
     os.environ["PCWIDGETS_NO_FEEDS"] = "1"
+    # Nor put the Shelf's island up: a board built here would watch the real
+    # mouse and could catch a real file. _check_shelf_wiring covers it.
+    os.environ["PCWIDGETS_NO_SHELF"] = "1"
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QColor, QImage, QPainter
     from PySide6.QtWidgets import QApplication
@@ -188,6 +191,10 @@ def selftest() -> int:
     _check_headlines(pal_mod.build("dark", "blue"))
     _check_due_soon(pal_mod.build("dark", "blue"))
     _check_drag_watch()
+    _check_shelf_store()
+    _check_thumbs()
+    _check_shelf_wiring()
+    _check_island()
     _check_crop()
     _check_app_window()
     print("all good.")
@@ -3518,6 +3525,21 @@ def _check_drag_watch() -> None:
     assert seen == [], f"catcher up for a window being moved: {seen}"
     signs["now"] = dw.DragSigns()
 
+    # Stood down with the button still held: for good, or until the drag comes
+    # back to the edge.
+    drag((900, 400), (950, 0))
+    watch.stand_down()
+    drag((950, 300), (950, 0))
+    let_go(950, 0)
+    drag((900, 400), (950, 0))
+    watch.stand_down(again=True)
+    drag((950, 300))
+    assert seen == ["up", "up"], f"caught again after standing down for good: {seen}"
+    drag((950, 0))
+    let_go(950, 0)
+    assert seen == ["up", "up", "up", "down"], f"a drag that came back wasn't caught: {seen}"
+    seen.clear()
+
     # A full-screen app in front: a catcher that was up comes down, and the
     # next press is judged afresh once it has gone.
     drag((900, 400), (950, 0))
@@ -3565,6 +3587,728 @@ def _check_drag_watch() -> None:
     print("  shelf drag watch: the catcher goes up only for a drag reaching the top edge "
           "above the island and comes down when it is let go; presses that start up "
           "there, window moves and full-screen apps let through; drops described")
+
+
+def _check_shelf_store() -> None:
+    """The Shelf keeps what it should, and never touches a file of yours.
+
+    Files are remembered where they are; only a browser's bytes and files in a
+    temp folder are copied. Taking things off throws out the Shelf's own copies
+    and nothing else - not even when the list on disk has been changed to call
+    somebody's document a copy. Runs in a folder of its own, with a stand-in
+    for the Recycle Bin.
+    """
+    import json
+    import shutil
+    import tempfile
+    import threading
+    import time
+
+    from PySide6.QtCore import QCoreApplication
+
+    from widgets.core import dragwatch, shelf, store
+
+    box = tempfile.mkdtemp(prefix="pcw-shelf-")
+    keep_env = {k: os.environ.get(k) for k in ("APPDATA", "LOCALAPPDATA")}
+    keep = (store._mirror_dir, store.report, dragwatch._temp_roots, shelf._gone)
+    app = QCoreApplication.instance() or QCoreApplication([])
+    said, thrown, shelves = [], [], []
+
+    def at(*parts, data=None):
+        path = os.path.join(box, *parts)
+        if data is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+        return path
+
+    def fake_bin(folder):
+        thrown.append(folder)
+        shutil.rmtree(folder)
+        return True
+
+    def fresh():
+        s = shelf.Shelf(discard=fake_bin)
+        s.hits = 0
+        s.changed.connect(lambda: setattr(s, "hits", s.hits + 1))
+        shelves.append(s)
+        settle(s)
+        return s
+
+    def settle(s):
+        end = time.monotonic() + 5
+        while s._checking and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+        assert not s._checking, "the look for missing files never came back"
+
+    try:
+        os.environ["APPDATA"], os.environ["LOCALAPPDATA"] = at("roaming"), at("local")
+        store._mirror_dir = lambda: at("mirror")
+        store.report = said.append
+        temp = os.path.normcase(os.path.realpath(at("temp")))
+        dragwatch._temp_roots = lambda: [temp]      # the sandbox is itself in temp
+
+        # Remembered in place; the first of a drop leads; dropped again, it
+        # comes back to the front instead of appearing twice.
+        a, b = at("docs", "a.txt", data=b"aaa"), at("docs", "b.png", data=b"bb")
+        s = fresh()
+        got = s.add_paths([a, b, a, at("docs", "nope.txt")])
+        assert (len(got.items), got.already, got.failed) == (2, 0, 1), got
+        assert [i.name for i in s.items] == ["a.txt", "b.png"] and s.hits == 1
+        assert [i.path for i in s.items] == [a, b] and not any(i.copy for i in s.items)
+        assert s.items[0].size == 3
+        got = s.add_paths([b.upper()])
+        assert (got.items, got.already) == ([], 1), got
+        assert [i.name for i in s.items] == ["b.png", "a.txt"]
+        got = s.add_paths([at("docs")])
+        assert got.items[0].folder and got.items[0].size is None
+
+        # Copied: a temp file, a browser's bytes. Not a folder in temp.
+        t = at("temp", "drag", "shot.png", data=b"png!")
+        c = s.add_paths([t]).items[0]
+        assert c.copy and c.path != t and open(c.path, "rb").read() == b"png!"
+        os.remove(t)
+        assert not s.add_paths([at("temp", "drag")]).items[0].copy
+        limit, shelf.COPY_LIMIT = shelf.COPY_LIMIT, 3
+        try:
+            big = at("temp", "big.bin", data=b"1234")
+            assert not s.add_paths([big]).items[0].copy, "too big to copy in a drop"
+        finally:
+            shelf.COPY_LIMIT = limit
+        got = s.add_virtual([("..\\..\\NUL.jpg", b"x"), ("pic.jpg", b"yy"), ("no.jpg", b"")],
+                            "https://example.com/p")
+        assert (len(got.items), got.failed) == (2, 1), got
+        root = os.path.realpath(shelf.copies_dir())
+        for i in got.items:
+            assert i.copy and i.url and os.path.dirname(os.path.dirname(i.path)) == \
+                shelf.copies_dir(), i.path
+        assert got.items[1].name == "pic.jpg"
+
+        for raw, want in (("NUL.txt", "_NUL.txt"), ("com1", "_com1"), ("a/b\\c:d", "a_b_c_d"),
+                          ("end. . ", "end"), ("", "Untitled"), ("...", "Untitled"),
+                          ("a\u202egpj.exe", "a_gpj.exe"), ("ok.jpg", "ok.jpg")):
+            assert shelf.safe_name(raw) == want, (raw, shelf.safe_name(raw))
+        long = shelf.safe_name("\U0001f600" * 200 + ".jpg")
+        assert long.endswith(".jpg") and shelf._units(long) <= shelf.NAME_LIMIT
+
+        assert shelf.describe(["a.txt"]) == "a.txt"
+        assert shelf.describe(["a.JPG", "b.png", "c.webp"]) == "3 photos"
+        assert shelf.describe(["a.jpg", "b.txt"]) == "2 items"
+
+        # Across a restart, and with either copy of the list lost or broken.
+        before = s.items
+        assert fresh().items == before
+        lists = shelf.Shelf._files()
+        with open(lists[0], "w") as fh:
+            fh.write("{ broken")
+        os.utime(lists[0], (time.time() + 60,) * 2)
+        assert fresh().items == before and said, "a broken list must be reported"
+        os.remove(lists[1])
+        assert fresh().items, "the backup wasn't read"
+        s._save()
+
+        # Off again: the copy's own folder goes; your file doesn't.
+        s.remove(c.id)
+        assert thrown == [os.path.join(root, c.id)] and not os.path.exists(c.path)
+        s.remove(next(i.id for i in s.items if i.path == a))
+        assert len(thrown) == 1 and os.path.exists(a)
+
+        # Missing: heard of from the thread, once, and never while asking.
+        settle(s)
+        hits, bid = s.hits, next(i.id for i in s.items if i.path == b)
+        os.remove(b)
+        assert not s.is_missing(bid)
+        s.check()
+        settle(s)
+        assert s.is_missing(bid) and s.hits == hits + 1
+        s.check()
+        settle(s)
+        assert s.hits == hits + 1, "said it changed when nothing had"
+        gate = threading.Event()
+        shelf._gone = lambda path, real=keep[3]: gate.wait(5) and real(path)
+        began = time.monotonic()
+        s.check()
+        s.check()
+        assert time.monotonic() - began < 1, "a slow drive held up the board"
+        gate.set()
+        settle(s)
+        shelf._gone = keep[3]
+
+        thrown.clear()
+        mine = [i for i in s.items if i.copy]
+        s.clear()
+        assert s.items == [] and len(thrown) == len(mine) == 2 and os.path.isdir(at("docs"))
+        assert fresh().items == []
+
+        # A list that lies: a document called a copy, ids that climb out, and
+        # entries that aren't entries. Then a lie told after loading.
+        doc = at("docs", "thesis.docx", data=b"years of work")
+        ident = "0123456789ab"
+        os.makedirs(os.path.join(shelf.copies_dir(), ident))
+        good = dict(id=ident, path=doc, name="thesis.docx", folder=False, size=1,
+                    added=1.0, copy=True, url="")
+        rows = [good, dict(good, id=".."), dict(good, path="relative.txt"), 7, None,
+                {"id": ident}, dict(good, id="ba9876543210", path=shelf.copies_dir())]
+        for dest in lists:
+            with open(dest, "w", encoding="utf-8") as fh:
+                json.dump({"items": rows}, fh)
+        thrown.clear()
+        s = fresh()
+        assert len(s.items) == 2 and not any(i.copy for i in s.items), s.items
+        for i in s.items:
+            i.copy = True
+        s.clear()
+        assert thrown == [] and os.path.exists(doc), "it threw out a file of yours"
+
+        # A junction where the copy's folder should be leads nowhere.
+        import _winapi
+        link = os.path.join(shelf.copies_dir(), "aaaaaaaaaaaa")
+        _winapi.CreateJunction(at("docs"), link)
+        fake = shelf.Item("aaaaaaaaaaaa", os.path.join(link, "thesis.docx"), "x", False,
+                          1, 1.0, True)
+        assert shelf.Shelf._own_folder(fake) is None, "followed a junction out"
+        os.rmdir(link)
+    finally:
+        for s in shelves:
+            s.shutdown()
+        store._mirror_dir, store.report, dragwatch._temp_roots, shelf._gone = keep
+        for k, v in keep_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(box, ignore_errors=True)
+    print("  shelf: files remembered in place, only vanishing ones copied; the list "
+          "survives a broken copy; only its own copies are ever thrown out")
+
+
+def _check_thumbs() -> None:
+    """The Shelf's pictures come the right way up in their own colours, a file
+    with no picture gives its icon, and a missing one is asked for once."""
+    import tempfile
+    import time as _t
+
+    from PySide6.QtCore import QThread
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+
+    from widgets.core import thumbs as th
+
+    asked, heard = [], []
+    real_load, real_again = th.load, th.LOOK_AGAIN
+
+    def load(path, folder=False):
+        asked.append(path)
+        return real_load(path, folder)
+
+    def until(test, sec=15.0):
+        end = _t.monotonic() + sec
+        while not test() and _t.monotonic() < end:
+            QApplication.processEvents()
+            _t.sleep(0.005)
+        assert test(), "timed out waiting for a picture"
+
+    def paint(path, colours, alpha=255):
+        img = QImage(300, 200, QImage.Format_ARGB32)
+        img.fill(0)
+        p = QPainter(img)
+        for i, name in enumerate(colours):
+            c = QColor(name)
+            c.setAlpha(alpha)
+            p.fillRect(150 * (i % 2), 100 * (i // 2), 150, 100, c)
+        p.end()
+        assert img.save(path)
+
+    def corners(img):
+        w, h = img.width(), img.height()
+        return [img.pixelColor(x, y) for y in (6, h - 7) for x in (6, w - 7)]
+
+    def same(img, colours, alpha=255):
+        return all(abs(got.red() - QColor(c).red()) < 12 and abs(got.green() - QColor(c).green()) < 12
+                   and abs(got.blue() - QColor(c).blue()) < 12 and abs(got.alpha() - alpha) < 6
+                   for got, c in zip(corners(img), colours))
+
+    four = ("#ff0000", "#00ff00", "#0000ff", "#ffff00")
+    thumbs = th.Thumbs()
+    thumbs.ready.connect(lambda p: heard.append((p, QThread.currentThread() is
+                                                 QApplication.instance().thread())))
+    th.load = load
+    try:
+        with tempfile.TemporaryDirectory(prefix="pcwidgets-thumbs-") as d:
+            solid, clear = os.path.join(d, "a.png"), os.path.join(d, "b.png")
+            text, gone = os.path.join(d, "c.txt"), os.path.join(d, "gone.png")
+            paint(solid, four)
+            paint(clear, four, 128)
+            with open(text, "w") as fh:
+                fh.write("hello")
+            for path in (solid, clear, text, d, gone):
+                assert thumbs.get(path) is None
+                thumbs.get(path)
+            until(lambda: not thumbs._asked)
+            img, picture = thumbs.get(solid)
+            assert picture and same(img, four), [c.name() for c in corners(img)]
+            img, picture = thumbs.get(clear)
+            assert picture and same(img, four, 128), [c.getRgb() for c in corners(img)]
+            for path in (text, d):
+                img, picture = thumbs.get(path)
+                assert not picture and not img.isNull(), "no icon"
+            assert sorted(asked) == sorted((solid, clear, text, d)), "asked twice"
+            assert all(gui for _p, gui in heard) and gone not in dict(heard)
+            for _ in range(50):
+                assert thumbs.get(gone) is None
+            assert not thumbs._asked, "a missing file is asked for on every paint"
+
+            th.LOOK_AGAIN = 0.0
+            heard.clear()
+            thumbs.get(text)
+            until(lambda: not thumbs._asked)
+            assert not heard and asked.count(text) == 1, "an unchanged file was made again"
+            turned = four[::-1]
+            paint(solid, turned)
+            os.utime(solid, (1, 1))
+            assert thumbs.get(solid) is not None, "the old picture went while the new one came"
+            until(lambda: heard)
+            assert same(thumbs.get(solid)[0], turned), "a file saved over kept its old picture"
+            until(lambda: not thumbs._asked)
+            heard.clear()
+            thumbs.forget(clear)
+            assert thumbs.get(clear) is None
+            thumbs.forget(clear)                        # while it is on its way
+            thumbs.get(text)
+            until(lambda: not thumbs._asked)
+            assert clear not in thumbs._kept and not heard, "a forgotten picture came back"
+            thread = thumbs._thread
+            thumbs.shutdown()
+            assert not thread.is_alive() and thumbs.get(solid) is None
+    finally:
+        th.load, th.LOOK_AGAIN = real_load, real_again
+        thumbs.shutdown()
+    print("  shelf pictures: upright, true colours, icons where there is no picture, "
+          "and a missing file asked for once")
+
+
+def _check_shelf_wiring() -> None:
+    """The Shelf's switch: on by default, one island while it is on and none
+    while it is off, the same answer in Settings and the tray, and remembered.
+
+    The island watches the real mouse, so a stand-in takes its place here. One
+    that fails to come up, or to close, must cost the Shelf and nothing else:
+    the board still builds, and closing still saves the layout.
+    """
+    import types
+    from unittest.mock import patch
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    from widgets import tray as tray_mod
+    from widgets.core import board as board_mod
+    from widgets.core import store
+    from widgets.ui.app import MainWindow
+
+    made, closed, said = [], [], []
+
+    class Island:
+        broken = ""
+
+        def __init__(self, board) -> None:
+            if self.broken == "start":
+                raise RuntimeError("no island today")
+            made.append(self)
+
+        def shutdown(self) -> None:
+            closed.append(self)
+            if self.broken == "close":
+                raise RuntimeError("stuck")
+
+    stub = types.ModuleType("widgets.ui.island")
+    stub.Island = Island
+    guard = os.environ.pop("PCWIDGETS_NO_SHELF", None)
+    real_tray = tray_mod._tray
+    main_display, left = _desk()
+    try:
+        with _sandboxed_layout(), _fake_displays([main_display, left]), \
+                patch.dict(sys.modules, {"widgets.ui.island": stub}), \
+                patch.object(board_mod, "report", said.append), \
+                patch.object(QSystemTrayIcon, "show"):
+            assert store.BoardState().shelf_enabled, "the Shelf should start switched on"
+            board = _quiet_board([])
+            assert board.island is made[0] and len(made) == 1, "the board built no island"
+            win = MainWindow(board)
+            win.setAttribute(Qt.WA_DontShowOnScreen)
+            page = win.settings
+            tray = tray_mod.WidgetTray(board, None)
+
+            def tick():
+                return next(a for a in tray._menu.actions() if a.text() == "Shelf")
+
+            assert page.shelf.isChecked() and tick().isChecked()
+            page.shelf.click()                          # off, from Settings
+            assert board.island is None and closed == made, "off left the island up"
+            assert not tick().isChecked(), "the tray still says the Shelf is on"
+            assert store.load().shelf_enabled is False, "off was not saved"
+            tick().trigger()                            # on again, from the tray
+            assert len(made) == 2 and board.island is made[1]
+            assert page.shelf.isChecked(), "Settings still says the Shelf is off"
+            assert store.load().shelf_enabled is True
+            board.set_shelf(True)
+            assert len(made) == 2, "a second island while one was up"
+            assert not said, said
+
+            board.set_shelf(False)
+            Island.broken = "start"
+            board.set_shelf(True)
+            assert board.island is None and len(said) == 1, "a failed island went unsaid"
+            Island.broken = "close"
+            board.set_shelf(True)
+            assert board.island is made[2]
+            tray.hide()
+            tray.deleteLater()
+            win.close()
+            win.deleteLater()
+            _close_test_board(board)
+            assert board._closed and board.island is None and closed[-1] is made[2], (
+                "an island that wouldn't close stopped the board closing")
+            assert len(said) == 2, said
+
+            os.environ["PCWIDGETS_NO_SHELF"] = "1"
+            board = _quiet_board([])
+            assert board.island is None and len(made) == 3, "the self-tests' guard was ignored"
+            _close_test_board(board)
+    finally:
+        tray_mod._tray = real_tray
+        os.environ.pop("PCWIDGETS_NO_SHELF", None)
+        if guard is not None:
+            os.environ["PCWIDGETS_NO_SHELF"] = guard
+    print("  shelf switch: on by default, Settings and the tray agree, one island at "
+          "most, and a broken one never takes the board with it")
+
+
+def _check_island() -> None:
+    """The Shelf's island: caught, dropped, opened, dragged out and hidden.
+
+    Driven the way Windows drives it - made-up pointer positions, and data
+    objects handed to the real IDropTarget through its vtable - with the window
+    never mapped. What has to hold: it takes the mouse only while a drag is
+    being caught or the pointer is inside the open Shelf, it never answers a
+    drag with Move, it opens only for a pointer that rests on it, and a file
+    dragged out is offered as a copy. Every state is drawn to
+    _selftest/_shelf_states.png.
+    """
+    import shutil
+    import tempfile
+
+    from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, Signal
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+
+    from widgets.core import dragwatch, oledrop, shelf as shelf_mod
+    from widgets.ui import island as mod
+
+    class Pictures(QObject):
+        """Stand-ins for Explorer's thumbnails: a coloured picture per photo."""
+        ready = Signal(str)
+
+        def get(self, path):
+            if not path.lower().endswith(".jpg"):
+                return None
+            img = QImage(96, 64, QImage.Format_ARGB32_Premultiplied)
+            img.fill(QColor.fromHsv(sum(path.encode()) * 37 % 360, 120, 215))
+            return img, True
+
+        def shutdown(self):
+            pass
+
+    app = QApplication.instance()
+    box = tempfile.mkdtemp(prefix="pcw-island-")
+    real = {k: os.environ.get(k) for k in ("APPDATA", "LOCALAPPDATA")}
+    mirror, in_temp = shelf_mod.store._mirror_dir, shelf_mod.dragwatch.in_temp
+    still = mod.winapi.animations_enabled
+    isl = None
+    objects = []
+    try:
+        for k in real:
+            os.environ[k] = os.path.join(box, k)
+        shelf_mod.store._mirror_dir = lambda: os.path.join(box, "mirror")
+        shelf_mod.dragwatch.in_temp = lambda _p: False      # the test files are in temp
+        mod.winapi.animations_enabled = lambda: True
+        files = []
+        for name in [f"IMG_40{i:02}.jpg" for i in range(21, 24)] + ["Lab report.pdf", "Notes.txt"] \
+                + [f"IMG_50{i:02}.jpg" for i in range(12)]:
+            files.append(os.path.join(box, name))
+            with open(files[-1], "wb") as fh:
+                fh.write(b"x")
+
+        clock = [1000.0]
+        kept = shelf_mod.Shelf(discard=lambda _f: True)
+        isl = mod.Island(None, shelf=kept, thumbs=Pictures(), offscreen=True)
+        isl.now = lambda: clock[0]
+        isl.watch = dragwatch.DragWatch(isl._watch_zone, signs=dragwatch.DragSigns,
+                                        fullscreen=lambda: False)
+        isl.watch.armed.connect(isl._armed)
+        isl.watch.disarmed.connect(isl._disarmed)
+        target = oledrop.DropTarget(isl)
+        everything = oledrop.COPY | oledrop.MOVE | oledrop.LINK
+
+        def at(x, y):               # a point in the island's window, on screen
+            return isl.x() + round(x * isl._s), isl.y() + round(y * isl._s)
+
+        def carry(paths=(), virtual=(), url=""):
+            objects.append(oledrop.make_data_object(paths, virtual, url))
+            return objects[-1]
+
+        def pull_up():              # a file dragged from mid-screen to the edge
+            for point in (at(280, 700), at(280, 0)):
+                isl.watch.step(True, QPoint(*point))
+
+        def let_go():
+            isl.watch.step(False, QPoint(*at(280, 20)))
+
+        def rest(x, y, seconds):    # the pointer, held still or not there
+            for _ in range(int(seconds / 0.05) + 1):
+                isl.pointer(False, QPoint(*at(x, y)))
+                clock[0] += 0.05
+
+        shots = []
+
+        def shot():
+            clock[0] += 0.9
+            shots.append(isl.render_at(clock[0]))
+
+        # Nothing kept: nothing there, and clicks go through.
+        assert isl.mode == "hidden" and isl._through and isl.render_at(clock[0]) is None
+        assert not isl.isVisible()
+
+        # A drag of files: caught, over it, dropped.
+        pull_up()
+        assert isl.arming and not isl._through, "not solid while catching a drag"
+        assert isl.mode == "hidden", "the island showed before anything said it was a file"
+        three = carry(files[:3])
+        hr, effect = target.call("DragEnter", three, 1, *at(60, 120), allowed=everything)
+        assert (hr, effect) == (0, oledrop.COPY) and isl.mode == "target", (effect, isl.mode)
+        shot()
+        assert target.call("DragOver", None, 1, *at(280, 30), allowed=everything)[1] == oledrop.COPY
+        assert isl.mode == "over" and not kept.items
+        shot()
+        # The button comes up; the drop arrives a moment after.
+        let_go()
+        assert not isl._through and isl.coming, "stood down before the drop could land"
+        assert target.call("Drop", three, 0, *at(280, 30), allowed=everything) == (0, oledrop.COPY)
+        assert isl.mode == "landed" and len(kept.items) == 3 and isl._through
+        assert (isl.drop_title, isl.drop_sub) == ("3 photos", "On the Shelf")
+        middle = isl.render_at(clock[0] + 0.3)
+        assert middle is not None and middle != isl.render_at(clock[0] + 2), "the count never bounced"
+        shot()
+        # Under the pointer that let go, it doesn't spring open.
+        clock[0] = isl.quiet_until - 1.0
+        rest(280, 24, 0.8)
+        assert not isl.opened, "it opened under the pointer that dropped the file"
+        isl._landing_over()
+        assert isl.mode == "pill"
+        shot()
+
+        # A source that allows only Move is refused, not obeyed.
+        pull_up()
+        hr, effect = target.call("DragEnter", carry([files[3]]), 1, *at(280, 30),
+                                 allowed=oledrop.MOVE)
+        assert effect == oledrop.NONE and not isl.coming, "answered a drag that can only move"
+        app.processEvents()
+        assert isl._through and isl.watch.state == dragwatch.LET_THROUGH, (
+            "stayed in the way of a drag it had refused")
+        let_go()
+
+        # Not a file - a tab, some text: out of the way until the button is up.
+        pull_up()
+        assert target.call("DragEnter", carry(url="https://example.com/"), 1,
+                           *at(280, 30), allowed=everything)[1] == oledrop.NONE
+        app.processEvents()
+        assert isl._through and isl.mode == "pill"
+        isl.watch.step(True, QPoint(*at(280, 0)))
+        assert not isl.arming, "caught again a drag it had already let through"
+        let_go()
+        # No drag at all, just a button held up there.
+        pull_up()
+        isl._not_a_drag()
+        assert isl._through and not isl.arming
+        let_go()
+
+        # Slipped off: it waits, goes, and comes back when the edge is touched.
+        pull_up()
+        target.call("DragEnter", carry([files[0], files[3]]), 1, *at(280, 30))
+        target.call("DragLeave")
+        assert isl.coming and isl._grace.isActive() and isl.mode == "target"
+        isl._drag_gone()
+        assert isl._through and isl.mode == "pill"
+        isl.watch.step(True, QPoint(*at(280, 400)))
+        isl.watch.step(True, QPoint(*at(280, 0)))
+        assert isl.arming, "a drag that came back wasn't caught"
+        both = carry([files[0], files[3]])
+        target.call("DragEnter", both, 1, *at(280, 30))
+        target.call("Drop", both, 0, *at(280, 30))
+        let_go()
+        assert isl.drop_title == "Lab report.pdf" and isl.drop_sub == "On the Shelf · 4 items", (
+            isl.drop_title, isl.drop_sub)
+        pull_up()
+        target.call("DragEnter", carry([files[3]]), 1, *at(280, 30))
+        target.call("Drop", objects[-1], 0, *at(280, 30))
+        let_go()
+        assert isl.drop_sub == "Already on the Shelf" and len(kept.items) == 4
+
+        # A browser's picture: bytes and no path, one with its size unsaid.
+        pull_up()
+        web = carry(virtual=[("beach.jpg", b"\xff\xd8 picture", False)],
+                    url="https://example.com/beach")
+        target.call("DragEnter", web, 1, *at(280, 30))
+        assert target.call("Drop", web, 0, *at(280, 30))[1] == oledrop.COPY
+        let_go()
+        got = kept.items[0]
+        assert got.copy and got.name == "beach.jpg" and got.url == "https://example.com/beach"
+        with open(got.path, "rb") as fh:
+            assert fh.read().startswith(b"\xff\xd8 picture")
+        kept.remove(got.id)
+        isl._landing_over()
+
+        # Opening: not for a pointer passing by, nor with a button held.
+        clock[0] += 5
+        rest(280, 24, 0.2)
+        rest(280, 500, 0.1)
+        rest(280, 24, 0.2)
+        assert not isl.opened, "it opened for a pointer passing over"
+        for _ in range(20):
+            isl.pointer(True, QPoint(*at(280, 24)))
+            clock[0] += 0.05
+        assert not isl.opened, "it opened with a button held"
+        rest(280, 24, 0.5)
+        assert isl.opened and isl.mode == "open" and not isl._through
+        body = isl.body()
+
+        def spot(r):                # a part of the open Shelf, in the window's pixels
+            return (body.topLeft() + r.center()) * isl._s
+
+        first = kept.items[0]
+        assert isl.part_at(spot(isl.clear_rect())) == "clear"
+        assert isl.part_at(spot(isl.x_rect(0))) == "x:" + first.id
+        assert isl.part_at(spot(QRectF(isl.tile_rect(1)))) == "tile:" + kept.items[1].id
+        isl._set_hover("tile:" + first.id)
+        shot()
+        # A press in the open Shelf is not a file on its way to it.
+        isl.watch.step(True, QPoint(*at(280, 100)))
+        assert isl.watch.state == dragwatch.LET_THROUGH, "a press on a tile could be caught"
+        isl.watch.step(False, QPoint(*at(280, 100)))
+        # Out from under the pointer it lets clicks through at once, then closes.
+        isl.pointer(False, QPoint(*at(280, 190)))
+        assert isl._through and isl.opened, "its shadow took a click"
+        rest(280, 400, 0.5)
+        assert not isl.opened and isl.mode == "pill"
+
+        # A file goes out as a copy, by its real path.
+        class NoDrag:
+            made = []
+
+            def __init__(self, _w):
+                self.made.append(self)
+
+            def setMimeData(self, md):
+                self.md = md
+
+            def setPixmap(self, pm):
+                self.pm = pm
+
+            def setHotSpot(self, _p):
+                pass
+
+            def exec(self, actions):
+                self.actions = actions
+                assert isl.dragging and isl._through, "in the way of its own file"
+                assert target.call("DragEnter", carry([files[0]]), 1, *at(280, 30))[1] \
+                    == oledrop.NONE, "it caught its own file"
+
+        real_drag, mod.QDrag = mod.QDrag, NoDrag
+        try:
+            isl.open_shelf()
+            isl._drag_out(first.id)
+        finally:
+            mod.QDrag = real_drag
+        out = NoDrag.made[0]
+        assert out.actions == Qt.CopyAction, "a file dragged out was offered as more than a copy"
+        assert [os.path.normcase(os.path.normpath(u.toLocalFile())) for u in out.md.urls()] \
+            == [os.path.normcase(first.path)] and not out.pm.isNull()
+        assert not isl.dragging and kept.items[0].id == first.id, "it left the Shelf"
+
+        # Missing: said so, and it can't be dragged out.
+        kept._missing[first.id] = True
+        isl.open_shelf()
+        made = len(NoDrag.made)
+        mod.QDrag = NoDrag
+        try:
+            isl._drag_out(first.id)
+        finally:
+            mod.QDrag = real_drag
+        assert len(NoDrag.made) == made, "a missing file was dragged out"
+        kept._missing[first.id] = True
+        shot()
+        kept._missing.clear()
+
+        # More than fit: the row scrolls, no further than its end.
+        kept.add_paths(files[5:])
+        assert isl._scroll_max() > 0
+        isl.scroll = 60
+        shot()
+        isl.close_shelf()
+        assert isl.size_.end[0] == 74, "no room for a two-figure count"
+        shot()
+
+        # A full-screen app: gone at once, and back afterwards.
+        isl.set_away(True)
+        assert not isl.isVisible() and isl.render_at(clock[0]) is None
+        isl.pointer(False, QPoint(*at(280, 24)))
+        assert not isl.opened
+        isl.set_away(False)
+        assert isl.mode == "pill" and isl.isVisible()
+
+        # Cleared: it goes, and the files stay where they were.
+        isl.open_shelf()
+        kept.clear()
+        clock[0] += 1
+        assert isl.mode == "hidden" and isl._mode() == "hidden" and not isl.opened
+        assert isl.render_at(clock[0]) is None
+        isl._show()
+        assert not isl.isVisible()
+        assert all(os.path.exists(f) for f in files), "the Shelf deleted a file"
+        assert target.failures == 0, "a drop handler raised"
+
+        # Each state in turn, at 100% and doubled for looking at closely.
+        w, h = shots[0].width(), shots[0].height()
+        sheet = QImage(w * 2, h * ((len(shots) + 1) // 2), QImage.Format_RGB32)
+        sheet.fill(QColor("#2a2c33"))
+        p = QPainter(sheet)
+        for i, img in enumerate(shots):
+            assert img is not None, f"state {i} drew nothing"
+            p.drawImage(w * (i % 2), h * (i // 2), img)
+        p.end()
+        out_dir = os.path.join(_write_dir(), "_selftest")
+        os.makedirs(out_dir, exist_ok=True)
+        sheet.save(os.path.join(out_dir, "_shelf_states.png"))
+    finally:
+        for ptr in objects:
+            oledrop.release(ptr)
+        if isl is not None:
+            isl.watch.stop()
+            isl.shutdown()
+            app.processEvents()
+        shelf_mod.store._mirror_dir, shelf_mod.dragwatch.in_temp = mirror, in_temp
+        mod.winapi.animations_enabled = still
+        for k, v in real.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(box, ignore_errors=True)
+    print("  shelf island: catches files and browser pictures through the real drop target, "
+          "never answers Move, lets every other drag and click through; opens for a pointer "
+          "that rests on it, hands files out as copies, hides for full-screen apps; "
+          "states in _selftest/_shelf_states.png")
 
 
 def _check_layout_mirror() -> None:

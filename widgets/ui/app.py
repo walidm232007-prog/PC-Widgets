@@ -1669,6 +1669,14 @@ class SettingsPage(QWidget):
                              "Show every widget over your windows - or press Ctrl+Alt+W.",
                              self.peek), self.INSET)
 
+        shelf = self._group(col, "Shelf")
+        self.shelf = Switch()
+        self.shelf.toggled.connect(board.set_shelf)
+        shelf.add(setting_row("save", "#ffd60a", "Shelf",
+                              "Drag files to the top of your main display to keep them "
+                              "handy, then drag them out where you need them.",
+                              self.shelf), self.INSET)
+
         dock = self._group(col, "Glass Dock")
         self.dock_enabled = Switch()
         self.dock_enabled.toggled.connect(lambda on: board.set_dock("enabled", on))
@@ -1792,6 +1800,7 @@ class SettingsPage(QWidget):
         self.layer_row.desc.setText(LAYER_TEXT.get(s.layer, ""))
         self.snap.set_quietly(s.snap)
         self.lock.set_quietly(s.locked)
+        self.shelf.set_quietly(s.shelf_enabled)
         self.dock_enabled.set_quietly(s.dock_enabled)
         self.dock_style.set_current(s.dock_style)
         self.dock_see_through.set_quietly(s.dock_see_through)
