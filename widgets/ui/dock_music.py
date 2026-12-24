@@ -216,7 +216,7 @@ class MusicPanel(DockPanel):
         if down and not self._was_down:
             x, y, _ = shell.cursor()
             if not self.capsule_on_screen().contains(QPointF(x, y)) and \
-                    not self.dock.geometry().contains(x, y):
+                    not self.dock.holds(x, y):
                 self.dock.close_music()     # the dock handles its own clicks
         self._was_down = down
 

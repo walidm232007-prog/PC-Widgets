@@ -912,7 +912,7 @@ class Board(QObject):
     # ------------------------------------------------------------------ #
     def set_dock(self, key: str, value) -> None:
         """Dock preferences use the same save and notification path as cards."""
-        if key in ("enabled", "replace_taskbar", "neon", "see_through"):
+        if key in ("enabled", "replace_taskbar", "neon", "see_through", "magnify"):
             value = bool(value)
         elif key == "neon_colors":
             from PySide6.QtGui import QColor
@@ -925,6 +925,11 @@ class Board(QObject):
                 return
         elif key == "bars":
             if value not in ("default", "neon"):
+                return
+        elif key == "magnify_size":
+            try:
+                value = max(120, min(200, int(value)))
+            except (TypeError, ValueError):
                 return
         elif key == "neon_strength":
             try:

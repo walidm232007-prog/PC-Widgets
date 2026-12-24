@@ -1363,6 +1363,86 @@ class Switch(Cached, QAbstractButton):
 
 
 # --------------------------------------------------------------------------- #
+#  Slider
+# --------------------------------------------------------------------------- #
+class Slider(Cached, QWidget):
+    """A value between two ends, picked by dragging: macOS's slider, its track
+    filled up to the knob. ``changed`` comes with each new step, while the drag
+    is still going, so what it sets can be watched."""
+
+    changed = Signal(int)
+
+    def __init__(self, low: int, high: int, step: int = 1, parent=None,
+                 width: int = 170) -> None:
+        super().__init__(parent)
+        self.low, self.high, self.step = low, high, step
+        self.value = low
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setFixedSize(width, 28)
+
+    def set_current(self, value: int) -> None:
+        """Show a value set elsewhere, without emitting ``changed``."""
+        self.value = max(self.low, min(self.high, int(value)))
+        self.update()
+
+    def _pick(self, value: float) -> None:
+        value = self.low + round((value - self.low) / self.step) * self.step
+        value = max(self.low, min(self.high, value))
+        if value != self.value:
+            self.value = value
+            self.update()
+            self.changed.emit(value)
+
+    def _ends(self) -> Tuple[float, float]:
+        return 12.0, self.width() - 12.0
+
+    def paint_key(self):
+        return (self.value, self.hasFocus(), self.isEnabled())
+
+    def paint(self, p: QPainter) -> None:
+        ui = current()
+        hints(p)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        a, b = self._ends()
+        y = self.height() / 2
+        x = a + (b - a) * (self.value - self.low) / (self.high - self.low)
+        p.fillPath(rounded(QRectF(a - 8, y - 2, b - a + 16, 4), 2),
+                   QColor(120, 120, 128, 82 if ui.dark else 51))
+        p.fillPath(rounded(QRectF(a - 8, y - 2, x - a + 8, 4), 2), QColor(ui.accent))
+        knob = QRectF(x - 10, y - 10, 20, 20)
+        paint_shadow(p, knob, 10, blur=4, alpha=80, dy=1.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        p.drawEllipse(knob)
+        if self.hasFocus():
+            ring = QColor(ui.accent)
+            ring.setAlpha(150)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(ring, 1.5))
+            p.drawEllipse(knob.adjusted(-1.5, -1.5, 1.5, 1.5))
+
+    def _drag(self, ev) -> None:
+        a, b = self._ends()
+        self._pick(self.low + (self.high - self.low) * (ev.position().x() - a) / (b - a))
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.LeftButton:
+            self._drag(ev)
+
+    def mouseMoveEvent(self, ev) -> None:
+        if ev.buttons() & Qt.LeftButton:
+            self._drag(ev)
+
+    def keyPressEvent(self, ev) -> None:
+        way = {Qt.Key_Left: -1, Qt.Key_Down: -1, Qt.Key_Right: 1, Qt.Key_Up: 1}.get(ev.key())
+        if way is None:
+            return super().keyPressEvent(ev)
+        self._pick(self.value + way * self.step)
+
+
+# --------------------------------------------------------------------------- #
 #  Colour swatches
 # --------------------------------------------------------------------------- #
 class Swatch(Cached, QAbstractButton):

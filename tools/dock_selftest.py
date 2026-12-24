@@ -356,6 +356,219 @@ def count_bends(glass):
     return bends
 
 
+def check_magnify(app, out, board):
+    """The row swells round the pointer: the button under it largest and
+    exactly where it was, its neighbours less, nothing overlapping or leaving
+    the capsule or the window; raised icons take clicks and the air beside
+    them doesn't; it settles back to the very same picture. Offscreen; a strip
+    of the steps is saved."""
+    from types import SimpleNamespace
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+    from widgets.core.board import Board
+    fake = SimpleNamespace(state=store.BoardState(), persist=lambda: None,
+                           prefs_changed=SimpleNamespace(emit=lambda: None))
+    for given, kept in ((150, 150), (900, 200), (5, 120), ("wide", 120)):
+        Board.set_dock(fake, "magnify_size", given)
+        assert fake.state.dock_magnify_size == kept, (given, fake.state.dock_magnify_size)
+    Board.set_dock(fake, "magnify", 0)
+    assert fake.state.dock_magnify is False
+
+    from widgets.ui.theme import Slider
+    slider, picked = Slider(120, 200, 5), []
+    slider.changed.connect(picked.append)
+    slider.set_current(160)
+    assert slider.value == 160 and not picked, "showing a value set it again"
+
+    def press(kind, x):
+        at = QPointF(x, 14)
+        app.sendEvent(slider, QMouseEvent(kind, at, at, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+
+    press(QEvent.MouseButtonPress, slider.width() / 2 + 1)
+    assert picked == [], "a press where the knob already is changed it"
+    for x in range(int(slider.width() / 2), slider.width() + 40, 3):
+        press(QEvent.MouseMove, x)
+    assert picked == [165, 170, 175, 180, 185, 190, 195, 200], picked
+    press(QEvent.MouseMove, -50)
+    assert picked[-1] == 120
+
+    board.palette = palette.build("dark")
+    state = board.state
+    state.dock_style, state.dock_magnify = "glass", True
+    state.dock_neon_motion = "static"           # running round, no two pictures match
+    motion = dockmod.winapi.animations_enabled
+    dockmod.winapi.animations_enabled = lambda: True
+    dock = GlassDock(board, preview=True)
+    dock._can_magnify = True
+    dock.setAttribute(Qt.WA_DontShowOnScreen)
+    snap = fake_snapshot()
+    for key, image in list(snap.icons.items()):
+        snap.large[key] = image.scaled(64, 64, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    dock._snap, dock._fg = snap, 101
+    dock._np = media.NowPlaying()
+    frames, times = [], []
+
+    def move(x, y):
+        at = QPointF(x, y)
+        app.sendEvent(dock, QMouseEvent(QEvent.MouseMove, at, at, Qt.NoButton, Qt.NoButton,
+                                        Qt.NoModifier))
+
+    def leave():
+        app.sendEvent(dock, QEvent(QEvent.Leave))
+
+    def settle():
+        end = time.monotonic() + 2.0
+        while dock._swell_tick.isActive() and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+        assert not dock._swell_tick.isActive(), "still working with the pointer at rest"
+
+    try:
+        for size in (120, 160, 200):
+            for neon in (False, True):
+                state.dock_magnify_size, state.dock_neon = size, neon
+                dock._limit = 1400
+                dock.sync()
+                dock.resize(1100, round(dock._top() + dockmod.WINDOW_H - dockmod.TOP))
+                dock.show()
+                pump(app, 0.05)
+                rest = {i: QRectF(r) for i, r, _ in dock._items}
+                capsule, before = QRectF(dock._capsule), dock.grab().toImage()
+                row = [i for i in rest if dockmod._in_row(i)]
+                middle = capsule.center().y()
+                y0 = dock._capsule.top() + 26
+                ends = set()
+                for ident in row:
+                    x = rest[ident].center().x()
+                    move(x, y0)
+                    settle()
+                    now = {i: r for i, r, _ in dock._items}
+                    assert dock._hover == ident, (ident, dock._hover)
+                    assert max(dock._scale, key=dock._scale.get) == ident
+                    assert abs(dock._scale[ident] - size / 100) < 0.01, dock._scale[ident]
+                    assert abs(now[ident].center().x() - x) < 0.6, "the button left the pointer"
+                    rects = sorted(now.values(), key=lambda r: r.left())
+                    assert all(a.right() <= b.left() + 0.6 for a, b in zip(rects, rects[1:]))
+                    icons = [(r.center().x() - 16 * dock._scale[i], r.center().x() + 16 * dock._scale[i])
+                             for i, r, _ in dock._items if i in dock._scale]
+                    assert all(a[1] < b[0] for a, b in zip(icons, icons[1:])), "icons overlap"
+                    cap = dock._capsule
+                    assert cap.left() >= dockmod.SIDE and cap.right() <= dock.width() - dockmod.SIDE
+                    assert rects[0].left() >= cap.left() and rects[-1].right() <= cap.right()
+                    top = dock._raised(ident, now[ident]).top()
+                    assert top >= 1, f"the icon is cut off at the top ({top})"
+                    if ident in row[3:-3]:
+                        ends.add((cap.left(), cap.right()))
+                assert len(ends) == 1, f"the dock's ends moved as the pointer ran along it: {ends}"
+                ident = row[5]
+                move(rest[ident].center().x(), y0)
+                settle()
+                frames.append(dock.grab().toImage())
+                if neon and size > 120:
+                    r = next(r for i, r, _ in dock._items if i == ident)
+                    c = frames[-1].pixelColor(round(r.center().x()) - 11, round(dock._capsule.top()) + 1)
+                    tile = frames[-1].pixelColor(round(r.center().x()) - 11, round(dock._capsule.top()) + 8)
+                    assert max(abs(c.red() - tile.red()), abs(c.green() - tile.green()),
+                               abs(c.blue() - tile.blue())) < 12, "the neon crosses a raised icon"
+                if size == 200:
+                    img = frames[-1]
+                    r = next(r for i, r, _ in dock._items if i == ident)
+                    up = dock._raised(ident, r)
+                    corner = QPointF(up.left() + 1, up.top() + 1)
+                    assert corner.y() < dock._capsule.top() - 10
+                    assert img.pixelColor(int(corner.x()), int(corner.y()) + 1).alpha() >= 1, \
+                        "a click in a raised icon's corner would go through the dock"
+                    assert dock._hit(corner)[0] == ident
+                    move(corner.x(), corner.y())
+                    assert dock._over_row, "the top of a raised icon let the pointer go"
+                    if not neon:
+                        assert img.pixelColor(int(dock._capsule.left()) + 30, 2).alpha() == 0, \
+                            "the air above the dock would take clicks"
+                    assert dock.holds(int(corner.x()) + dock.x() + 1, int(corner.y()) + dock.y() + 1)
+                    assert not dock.holds(dock.x() + 1, dock.y() + 1)
+                # In over the music: the row settles, to the pixel.
+                move(rest["music"].center().x(), y0)
+                settle()
+                leave()
+                settle()
+                pump(app, 0.05)
+                assert not dock._scale and dock._capsule == capsule
+                assert {i: r for i, r, _ in dock._items} == rest
+                assert dock.grab().toImage() == before, "it didn't settle back to what it was"
+
+        # Halfway in, and a pointer that comes back at the other end: no jump.
+        state.dock_magnify_size, state.dock_neon = 200, False
+        dock.sync()
+        first, last = row[1], row[-2]
+        move(rest[first].center().x(), y0)
+        seen = []
+        end = time.monotonic() + 0.4
+        while time.monotonic() < end:
+            app.processEvents()
+            seen.append(max(dock._scale.values(), default=1.0))
+            time.sleep(0.004)
+        assert any(1.15 < v < 1.8 for v in seen), "it appeared at full size"
+        assert seen == sorted(seen), "it didn't grow steadily"
+        leave()
+        pump(app, 0.03)
+        at = dock._bent[1]
+        move(rest[last].center().x(), y0)
+        dock._swell_step()
+        assert abs(dock._bent[1] - at) < abs(dock._bent[1] - rest[last].center().x()), "it jumped"
+        settle()
+        assert max(dock._scale, key=dock._scale.get) == last
+
+        # What a frame costs: running along the row, and while the ends move.
+        def cost(step):
+            spent = []
+            for i in range(60):
+                t0 = time.perf_counter()
+                step(i)
+                dock._bend_row()
+                dock._static = None
+                dock._render()
+                spent.append((time.perf_counter() - t0) * 1000)
+            return sorted(spent)[len(spent) // 2]
+
+        dock._swell_tick.start()
+        a, b = rest[row[3]].center().x(), rest[row[-4]].center().x()
+
+        def along(i):
+            dock._point = a + (b - a) * i / 60
+
+        def swelling(i):
+            dock._rise = i / 60
+            dock._base = None
+
+        running, growing = cost(along), cost(swelling)
+        dock._settle_row()
+        assert not dock._scale
+        # Off, and in the set-up's preview, nothing moves.
+        state.dock_magnify = False
+        dock.sync()
+        assert dock._top() == dockmod.TOP
+        move(rest[row[4]].center().x(), y0)
+        assert not dock._swell_tick.isActive() and not dock._scale
+    finally:
+        dockmod.winapi.animations_enabled = motion
+        dock.close()
+        state.dock_magnify, state.dock_magnify_size, state.dock_neon = True, 160, False
+        state.dock_neon_motion = "circulate"
+    strip = QImage(1100, sum(f.height() for f in frames), QImage.Format_RGB32)
+    strip.fill(QColor("#5b6b80"))
+    p = QPainter(strip)
+    y = 0
+    for f in frames:
+        p.drawImage(0, y, f)
+        y += f.height()
+    p.end()
+    assert strip.save(str(out / "magnify.png"))
+    print(f"PASS: the row swells round the pointer at every size - largest under it and still "
+          f"under it, nothing overlapping, the dock's ends still as it runs along - raised icons "
+          f"take clicks and the air beside them doesn't, and it settles back to the pixel "
+          f"({running:.1f} ms a frame along the row, {growing:.1f} as it swells)")
+
+
 def check_liquid(app, out):
     """The dock's glass is liquid, as the cards' is: bent once for where it
     rests and drawn again from that - a hover, a redraw - with its lit rim.
@@ -1933,6 +2146,7 @@ def main():
     check_neon(out, board)
     check_neon_bars(out, board)
     check_row_animation(app, out, board)
+    check_magnify(app, out, board)
     check_liquid(app, out)
     check_see_through(app, out)
     check_cover_fade(app, out, board)

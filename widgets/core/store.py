@@ -100,6 +100,8 @@ class BoardState:
     dock_style: str = "glass"       # glass | solid, independent of the cards
     dock_see_through: bool = True   # glass shows the windows behind the dock (behind.py)
     dock_color: str = ""            # empty follows the board's light/dark theme
+    dock_magnify: bool = True       # icons swell under the pointer, as on a Mac's Dock
+    dock_magnify_size: int = 160    # how large the one under it gets, in percent: 120-200
     dock_music_side: str = "left"
     dock_replace_taskbar: bool = True
     # The dock turned Windows' "Automatically hide the taskbar" on, and it was off
