@@ -15,6 +15,7 @@
 *.ttf binary
 *.pyd binary
 *.dll binary
+*.onnx binary
 *.zip binary
 
 # Vendored third-party code - keep it byte-identical to upstream and out of

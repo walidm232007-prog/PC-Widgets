@@ -6,11 +6,13 @@ Small
     City        a bold dial with twelve bars and the city's code
     Digital     the time set huge, with a ring of second ticks round the edge
     World       four little dials for four cities
+    Photo       the time in tall glass figures, behind the subject of a photo
 
 Medium
     Digital     the original: date above, the time set large
     Flip        a split-flap clock whose cards fall when the minute turns
     World       four cities in a row, each with its offset from here
+    Photo       as at small size, across the wider photo
 
 "classic" is the key of each size's original face, so a saved layout looks
 exactly as it did until someone picks another face.
@@ -19,12 +21,16 @@ exactly as it did until someone picks another face.
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainterPath, QPen
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QTransform,
+)
 
-from ..core.card import PAD, Fader, WidgetCard
+from ..core import cutout, imagefit, letters
+from ..core.card import PAD, RADIUS, Fader, WidgetCard, squircle
 
 # The time's typography, offered in the right-click menu. Qt synthesises any
 # face the font lacks, so these all work on the fallback stack too.
@@ -35,6 +41,30 @@ TIME_WEIGHTS = (
 )
 TIME_WIDTHS = (("Condensed", 78), ("Normal", 100), ("Wide", 122), ("Extra wide", 140))
 DEFAULT_WEIGHT = QFont.DemiBold
+
+# The Photo face. Its figures are stretched to the card's height the way Apple's
+# are: only where a figure's strokes run upright, so the strokes across keep
+# their thickness. For each, those stretches as fractions of its height.
+STRETCHES = {
+    "0": ((0.28, 0.72),), "1": ((0.40, 0.98),), "2": ((0.26, 0.80),),
+    "3": ((0.22, 0.38), (0.62, 0.78)), "4": ((0.05, 0.58),),
+    "5": ((0.17, 0.33), (0.60, 0.78)), "6": ((0.22, 0.36), (0.60, 0.78)),
+    "7": ((0.20, 0.98),), "8": ((0.20, 0.36), (0.64, 0.80)),
+    "9": ((0.22, 0.40), (0.64, 0.78)),
+}
+# The time can be told while at least this much of each figure shows, and this
+# much of what sets it apart from any other figure; otherwise it moves in front.
+LEAST_SEEN = 0.12
+LEAST_APART = 0.20
+# In front, the figures are this much fainter where they cross the subject, so
+# the photo keeps its depth.
+VEILED = 0.42
+# The photo is shaded evenly until its brighter parts are down to this, so
+# white figures stand out on snow as on night.
+PHOTO_LEVEL = 0.56
+# How much more white than usual the figures take over a photo: less than the
+# other cards' text, which is a quarter their size (letters.PHOTO_WASH).
+PHOTO_FIGURES = 0.14
 
 # Apple's clock orange - the second hand on every Mac clock face.
 ORANGE = "#ff9500"
@@ -150,8 +180,9 @@ class ClockWidget(WidgetCard):
 
     FACES = {
         "small": (("classic", "Minimal"), ("dial", "Classic"), ("city", "City"),
-                  ("digital", "Digital"), ("world", "World clock")),
-        "medium": (("classic", "Digital"), ("flip", "Flip"), ("world", "World clock")),
+                  ("digital", "Digital"), ("world", "World clock"), ("photo", "Photo")),
+        "medium": (("classic", "Digital"), ("flip", "Flip"), ("world", "World clock"),
+                   ("photo", "Photo")),
     }
     # The faces whose picture changes every second.
     SECONDS = {"small": {"classic", "dial", "city", "digital", "world"},
@@ -168,6 +199,13 @@ class ClockWidget(WidgetCard):
         self._flip_prev = None
         self._flip = Fader(self, fps=None)
         self._flip.finish()
+        # The photo face: what was worked out for the photo as it's placed now.
+        self._figures_kept: dict = {}
+        self._masks_kept: dict = {}
+        self._cover_kept = None     # (key, how much of each card pixel is subject)
+        self._front_kept = None     # (key, the subject cut from the photo)
+        self._shade_kept = None     # (the picture's key, how dark to shade it)
+        self._watching = False      # listening for the cut-out
 
     # ------------------------------------------------------------------ #
     #  Faces
@@ -265,7 +303,7 @@ class ClockWidget(WidgetCard):
         if self.size_class == "small":
             {"classic": self._analog, "dial": self._paint_dial,
              "city": self._paint_city, "digital": self._paint_digital_ring,
-             "world": self._paint_world_grid}[face](p, r, now)
+             "world": self._paint_world_grid, "photo": self._paint_photo}[face](p, r, now)
             return
         if face == "flip":
             if self._flip_shown is None:
@@ -273,6 +311,8 @@ class ClockWidget(WidgetCard):
             self._paint_flip(p, r)
         elif face == "world":
             self._paint_world_row(p, r, now)
+        elif face == "photo":
+            self._paint_photo(p, r, now)
         else:
             if self._shown is None:
                 self._shown = self._block(now)
@@ -615,6 +655,303 @@ class ClockWidget(WidgetCard):
         p.restore()
 
     # ------------------------------------------------------------------ #
+    #  Photo: tall glass figures behind the subject of the photo
+    # ------------------------------------------------------------------ #
+    @property
+    def glass_text(self) -> bool:
+        # The Photo face is glass by design; the others when picked.
+        if self.face == "photo":
+            return letters.available()
+        return WidgetCard.glass_text.fget(self)
+
+    @property
+    def needs_photo(self) -> bool:
+        return self.face == "photo" and not self.config.get("image")
+
+    cut_out = True                  # False for the gallery's sample
+
+    def _paint_photo(self, p, r: QRectF, now: datetime) -> None:
+        if self._shown is None:
+            self._shown = self._block(now)
+        t = self._fade.value if self._fade.active and self._prev is not None else 1.0
+        colour, wash = self.config.get("fg") or "#ffffff", PHOTO_FIGURES
+        if not self.config.get("image"):
+            colour, wash = self.palette_.text, None
+            self.text(p, QRectF(r.left(), r.bottom() - 12, r.width(), 16),
+                      "Choose a photo", 8.5, self.palette_.text_dim,
+                      align=Qt.AlignCenter)
+        if t < 1.0:
+            self.figure(p, self._tall(self._prev[1])[0], colour, 1.0 - t, wash)
+        self.figure(p, self._tall(self._shown[1])[0], colour, t, wash)
+
+    def _tall(self, hhmm: str):
+        """The time as one shape filling the card, the shape of each figure by
+        itself, how much the font's were enlarged, and the box they fill."""
+        card = self.card_rect()
+        note = 0.0 if self.config.get("image") else 14.0
+        key = (hhmm, card.width(), card.height(), note, self.config.get("font"))
+        kept = self._figures_kept.get(key)
+        if kept is not None:
+            return kept
+        small = self.size_class == "small"
+        box = card.adjusted(17 if small else 26, 19, -17 if small else -26, -19 - note)
+        f = self._digital_font(100)
+        zero = letters.outline(f, "0", QPointF(0, 0)).boundingRect()
+        gap = zero.width() * 0.17
+        # Side by side first, at the font's own proportions.
+        placed, x = [], 0.0
+        for ch in hhmm:
+            shape = letters.outline(f, ch, QPointF(0, 0))
+            b = shape.boundingRect()
+            w = zero.width() * 0.25 if ch == ":" else b.width()
+            placed.append((ch, shape, b, x))
+            x += w + gap
+        # Sized as if every figure were a 0, so the time doesn't grow and shrink
+        # from one minute to the next.
+        full = (len(hhmm) - 1) * (zero.width() + gap) + zero.width() * 0.25
+        scale = min(box.width() / full, box.height() / zero.height())
+        left = box.center().x() - (x - gap) * scale / 2.0
+        whole, each = QPainterPath(), []
+        whole.setFillRule(Qt.WindingFill)
+        for ch, shape, b, x in placed:
+            at = left + x * scale
+            if ch == ":":
+                d = zero.width() * 0.25 * scale
+                for y in (0.34, 0.66):
+                    whole.addEllipse(QPointF(at + d / 2, box.top() + box.height() * y), d / 2, d / 2)
+                continue
+            shape = self._stretched(ch, shape, b, scale, at, box)
+            whole.addPath(shape)
+            each.append(shape)
+        if len(self._figures_kept) > 7:
+            self._figures_kept.clear()
+        self._figures_kept[key] = (whole, each, scale, box)
+        return whole, each, scale, box
+
+    @staticmethod
+    def _stretched(ch: str, shape: QPainterPath, b: QRectF, scale: float, left: float,
+                   box: QRectF) -> QPainterPath:
+        """One figure drawn ``scale`` times its size and then pulled to the
+        height of ``box`` along its upright strokes."""
+        zones = STRETCHES.get(ch, ((0.0, 1.0),))
+        natural = b.height() * scale
+        free = sum(z1 - z0 for z0, z1 in zones) * natural
+        k = max(1.0, (box.height() - natural + free) / free)
+
+        def down(y: float) -> float:
+            y = (y - b.top()) * scale
+            out = y
+            for z0, z1 in zones:
+                out += (min(max(y, z0 * natural), z1 * natural) - z0 * natural) * (k - 1.0)
+            return box.top() + out
+
+        path = QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        fine = 8.0                         # flattened this much larger, so curves stay smooth
+        for poly in shape.toSubpathPolygons(QTransform.fromScale(fine, fine)):
+            points = [(q.x() / fine, q.y() / fine) for q in poly]
+            for i, (x1, y1) in enumerate(points):
+                if i == 0:
+                    path.moveTo(left + (x1 - b.left()) * scale, down(y1))
+                    continue
+                x0, y0 = points[i - 1]
+                # A long slanted stroke bends where a stretch begins, so it's
+                # carried across in short steps.
+                steps = 1 if abs(x1 - x0) < 1e-6 else max(1, int(abs(y1 - y0) / 2.0))
+                for j in range(1, steps + 1):
+                    path.lineTo(left + (x0 + (x1 - x0) * j / steps - b.left()) * scale,
+                                down(y0 + (y1 - y0) * j / steps))
+            path.closeSubpath()
+        return path
+
+    def photo_scrim(self, vis: QRectF, piece) -> QBrush:
+        if self.face != "photo":
+            return super().photo_scrim(vis, piece)
+        kept = self._shade_kept
+        key = piece.image.cacheKey()
+        if kept is None or kept[0] != key:
+            tiny = piece.image.scaled(24, 24, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            tones = sorted(tiny.pixelColor(x, y).lightnessF() for x in range(24) for y in range(24))
+            bright = tones[int(len(tones) * 0.75)]
+            shade = min(0.5, max(0.06, 1.0 - PHOTO_LEVEL / max(0.01, bright)))
+            kept = self._shade_kept = (key, shade)
+        return QBrush(QColor(0, 0, 0, int(255 * kept[1])))
+
+    def _subject(self):
+        """(the photo, its subject's outline), or None: no photo, none found
+        yet, or nothing in it stands out."""
+        path = self.config.get("image")
+        if not path or not self.cut_out or self.face != "photo" or not letters.available():
+            return None
+        photo = imagefit.load(path)
+        if photo is None:
+            return None
+        found = cutout.finder()
+        if not self._watching:
+            self._watching = True
+            found.ready.connect(self._subject_ready)
+        outline = found.subject(path, photo)
+        return None if outline is None else (photo, outline)
+
+    def _subject_ready(self, path: str) -> None:
+        if path == self.config.get("image"):
+            self.update()
+
+    def _outline_on_card(self, photo: QImage, outline: QImage, dev: float) -> QImage:
+        """The outline as the photo is placed on the card, ``dev`` pixels to
+        each of the card's."""
+        card = self.card_rect()
+        img = QImage(max(1, round(card.width() * dev)), max(1, round(card.height() * dev)),
+                     QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        placed = imagefit.place(photo.width(), photo.height(), card.width(), card.height(),
+                                imagefit.from_config(self.config))
+        piece = imagefit.render_region(outline, placed, (0.0, 0.0, card.width(), card.height()), dev)
+        if piece is not None:
+            q = QPainter(img)
+            q.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            x, y, w, h = piece.target
+            q.drawImage(QRectF(x * dev, y * dev, w * dev, h * dev), piece.image)
+            q.end()
+        return img
+
+    def readable(self, hhmm: str) -> bool:
+        """Whether the time can be told with the subject in front of it: some
+        of each figure shows, and enough of what sets it apart from the others
+        it might be. A 3 behind a car bonnet can be mostly in view and still
+        look like a 0; a 1 half behind someone's arm is plainly a 1."""
+        subject = self._subject()
+        if subject is None:
+            return True
+        import numpy as np
+        card = self.card_rect()
+        key = (subject[1].cacheKey(), card.width(), card.height(),
+               imagefit.from_config(self.config).key(), self.config.get("font"))
+        if self._cover_kept is None or self._cover_kept[0] != key:
+            img = self._outline_on_card(*subject, 1.0)
+            a = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.width(), 4)
+            self._cover_kept = (key, 1.0 - a[..., 3].astype(np.float32) / 255.0, {})
+        clear, known = self._cover_kept[1:]
+        if hhmm not in known:
+            if len(known) > 7:
+                known.clear()
+            known[hhmm] = self._told_apart(hhmm, clear)
+        return known[hhmm]
+
+    def _told_apart(self, hhmm: str, clear) -> bool:
+        import numpy as np
+        card = self.card_rect()
+        _whole, each, scale, box = self._tall(hhmm)
+        digits = hhmm.replace(":", "")
+        for i, (ch, shape) in enumerate(zip(digits, each)):
+            # What it could be, where it stands: 10, 11 and 12 are the only
+            # hours of two figures, and minutes stop at 59.
+            if len(digits) == 4 and i < 2:
+                could = "1" if i == 0 else "012"
+            else:
+                could = "0123456789" if i == len(digits) - 1 else (
+                    "012345" if i == len(digits) - 2 else "123456789")
+            b = shape.boundingRect()
+            wide = int(math.ceil(b.width())) + 24
+            x0 = int(round(b.center().x() - card.left() - wide / 2.0))
+            y0 = int(round(box.top() - card.top()))
+            mine = self._figure_mask(ch, scale, box.height(), wide)
+            seen = np.zeros_like(mine)          # the card there, 1 where clear
+            h = min(seen.shape[0], clear.shape[0] - y0)
+            l, r = max(0, x0), min(clear.shape[1], x0 + wide)
+            seen[:h, l - x0:r - x0] = clear[y0:y0 + h, l:r]
+            if (mine * seen).sum() < LEAST_SEEN * mine.sum():
+                return False
+            for other in could:
+                if other == ch:
+                    continue
+                apart = np.abs(mine - self._figure_mask(other, scale, box.height(), wide))
+                if (apart * seen).sum() < LEAST_APART * apart.sum():
+                    return False
+        return True
+
+    def _figure_mask(self, ch: str, scale: float, tall: float, wide: int):
+        """A figure by itself, centred in a strip ``wide`` across, 0 to 1."""
+        import numpy as np
+        key = (ch, round(scale, 4), tall, wide, self.config.get("font"))
+        kept = self._masks_kept.get(key)
+        if kept is None:
+            shape = letters.outline(self._digital_font(100), ch, QPointF(0, 0))
+            shape = self._stretched(ch, shape, shape.boundingRect(), scale, 0.0,
+                                    QRectF(0, 0, wide, tall))
+            img = QImage(wide, int(math.ceil(tall)), QImage.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.Antialiasing, True)
+            q.translate(wide / 2.0 - shape.boundingRect().center().x(), 0)
+            q.fillPath(shape, Qt.black)
+            q.end()
+            a = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), wide, 4)
+            kept = a[..., 3].astype(np.float32) / 255.0
+            if len(self._masks_kept) > 160:
+                self._masks_kept.clear()
+            self._masks_kept[key] = kept
+        return kept
+
+    def time_in_front(self, hhmm: str) -> bool:
+        return not self.readable(hhmm)
+
+    def paint_live(self, p, r: QRectF) -> None:
+        """The subject, over the figures: the photo again, cut to its outline.
+        When it would hide too much of the time it's laid on faintly instead,
+        and the time shows through it, in front."""
+        if self.face != "photo" or self._shown is None:
+            return
+        subject = self._subject()
+        if subject is None:
+            return
+        show = VEILED if self.time_in_front(self._shown[1]) else 1.0
+        if self._fade.active and self._prev is not None:
+            before = VEILED if self.time_in_front(self._prev[1]) else 1.0
+            show = before + (show - before) * self._fade.value
+        card = self.card_rect()
+        t = p.worldTransform()
+        dev = (math.hypot(t.m11(), t.m12()) or 1.0) * p.device().devicePixelRatioF()
+        path = self.config["image"]
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            return
+        key = (path, stamp, subject[1].cacheKey(), card.width(), card.height(), round(dev, 3),
+               imagefit.from_config(self.config).key())
+        kept = self._front_kept
+        if kept is None or kept[0] != key:
+            mask = self._outline_on_card(*subject, dev)
+            img = QImage(mask.size(), QImage.Format_ARGB32_Premultiplied)
+            img.fill(Qt.transparent)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.Antialiasing, True)
+            q.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            q.scale(dev, dev)
+            q.translate(-card.topLeft())
+            layer = self._image_layer(q, card)
+            if layer is not None:
+                self._draw_image_layer(q, card, layer[0])
+            q.resetTransform()
+            q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            q.drawImage(0, 0, mask)
+            q.end()
+            kept = self._front_kept = (key, img)
+        p.save()
+        # Clear of the card's edge, where the rings round a card are drawn. The
+        # photo is the same either side of the line, so it doesn't show.
+        clip = squircle(card.adjusted(4, 4, -4, -4), RADIUS - 4)
+        if p.opacity() < 1.0:
+            # A faded card would show the subject twice over: only where it
+            # covers a figure, then.
+            clip = clip.intersected(self._tall(self._shown[1])[0])
+        p.setClipPath(clip)
+        p.setOpacity(p.opacity() * show)
+        p.drawImage(QRectF(card.left(), card.top(), kept[1].width() / dev,
+                           kept[1].height() / dev), kept[1])
+        p.restore()
+
+    # ------------------------------------------------------------------ #
     #  Medium: World clock
     # ------------------------------------------------------------------ #
     def _paint_world_row(self, p, r: QRectF, now: datetime) -> None:
@@ -653,7 +990,7 @@ class ClockWidget(WidgetCard):
             for key, name in faces:
                 f = QAction(name, sub, checkable=True)
                 f.setChecked(key == self.face)
-                f.triggered.connect(lambda _c=False, k=key: self.set_face(k))
+                f.triggered.connect(lambda _c=False, k=key: self._pick_face(k))
                 g.addAction(f)
                 sub.addAction(f)
 
@@ -674,6 +1011,23 @@ class ClockWidget(WidgetCard):
 
         if face == "classic" and self.size_class == "medium":
             self._time_style_menu(menu)
+        if face == "photo":
+            from ..core import appearance
+            a = QAction("Change photo…" if self.config.get("image") else "Choose photo…", menu)
+            a.triggered.connect(lambda: appearance._pick_image(self))
+            menu.addAction(a)
+            if self.config.get("image"):
+                a = QAction("Move or zoom photo…", menu)
+                a.triggered.connect(lambda: appearance._adjust_image(self))
+                menu.addAction(a)
+
+    def _pick_face(self, key: str) -> None:
+        """A face picked from the menu. The Photo face is nothing without a
+        photo, so picking it asks for one."""
+        self.set_face(key)
+        if self.needs_photo:
+            from ..core import appearance
+            appearance._pick_image(self)
 
     def _time_style_menu(self, menu) -> None:
         """A Time style submenu: weight, width and italic for the digits."""

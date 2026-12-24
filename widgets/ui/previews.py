@@ -14,6 +14,7 @@ nothing behind it, and the window's plain well shows round it.
 
 from __future__ import annotations
 
+import os
 from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import QPoint, Qt
@@ -28,6 +29,12 @@ from ..core.card import MARGIN, WidgetCard, card_size
 SAMPLE_CONFIG = {
     "weather": {"lat": 51.5072, "lon": -0.1276, "place": "London, GB"},
 }
+
+
+# The gallery's Photo clock, before there's a photo of the user's own to show.
+SAMPLE_PHOTO = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "assets", "weather", "storm.jpg")
 
 
 def compose(card: WidgetCard, w: int, h: int, pad: float = 14.0,
@@ -73,7 +80,11 @@ def sample(kind: str, size: str, palette, glass=None,
     config = dict(SAMPLE_CONFIG.get(kind, {}))
     if face:
         config["faces"] = {size: face}
+    if kind == "clock" and face == "photo":
+        config["image"] = SAMPLE_PHOTO
     card = cls(palette, size, config)
+    if config.get("image") == SAMPLE_PHOTO:
+        card.cut_out = False            # a landscape: nothing to stand in front
     card.glass = glass
     card.move(*sample_spot(card.size_class))
     samples.prepare(card)

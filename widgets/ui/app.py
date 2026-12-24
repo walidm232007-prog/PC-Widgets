@@ -816,6 +816,8 @@ class GalleryTile(Cached, QWidget):
             return
         board.spotlight(card)
         self.add.flash("Added")
+        if getattr(card, "needs_photo", False):
+            cropper.choose(card, self.win)
         on = "your desktop"
         if where is not None:
             on = f"your {displays.labels(board.screens).get(where, 'Main')} display"

@@ -206,6 +206,18 @@ Linux and runs as its own program, not part of this one.
 **AirDrop** is a trademark of Apple Inc., used only to say what this
 interoperates with. The widget will not be called AirDrop.
 
+## Photo clock's cut-out — U-2-Net — Apache License 2.0  *(redistributed, see `assets/cutout/`)*
+
+The clock's Photo face finds the subject of a photo with U²-Netp, the small model
+of [U-2-Net](https://github.com/xuebinqin/U-2-Net) by Xuebin Qin, Zichen Zhang,
+Chenyang Huang, Masood Dehghan, Osmar R. Zaiane and Martin Jagersand.
+`assets/cutout/u2netp.onnx` is the ONNX conversion published by
+[rembg](https://github.com/danielgatis/rembg), unchanged. The licence is in
+`assets/cutout/LICENSE-U-2-Net.txt`.
+
+It is run by the `onnxruntime.dll` that is part of Windows, which is not
+redistributed here.
+
 ## Liquid glass maths — Glisse — MIT
 
 <https://github.com/0kzh/glisse>, Kelvin Zhang's liquid glass for the web. None
