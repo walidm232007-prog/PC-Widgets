@@ -44,7 +44,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 from PySide6.QtGui import QImage
@@ -197,6 +197,19 @@ def field(w: int, h: int, radius: float, step: int = STEP) -> Field:
                  float(max(np.abs(ox).max(initial=0.0), np.abs(oy).max(initial=0.0)) * SPLIT[0]))
 
 
+@lru_cache(maxsize=48)
+def _slice(w: int, h: int, radius: float, step: int, x0: int, x1: int) -> Field:
+    """The columns of a pane's field from ``x0`` to ``x1`` px across."""
+    f = field(w, h, radius, step)
+    a, b = max(0, x0 // f.step), min(f.cols, -(-x1 // f.step))
+    keep = (f.bent_cols >= a) & (f.bent_cols < b)
+    rows, cols = f.bent_rows[keep], f.bent_cols[keep] - a
+    return Field((b - a) * f.step, h, f.step, b - a, f.rows, f.ox[:, a:b], f.oy[:, a:b],
+                 rows, cols, (rows * (b - a) + cols).astype(np.int64),
+                 f.bent_x[keep] - a * f.step, f.bent_y[keep], f.pull_x[keep], f.pull_y[keep],
+                 f.reach)
+
+
 # Each colour's share of a pull, in a column to scale a row of pulls by.
 _SPLIT = np.array(SPLIT, np.float32)[:, None]
 
@@ -246,16 +259,21 @@ def _sample(planes: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 
 def bend(planes: np.ndarray, scale: int, origin: Tuple[int, int],
-         sx: int, sy: int, w: int, h: int, radius: float, step: int = STEP) -> QImage:
+         sx: int, sy: int, w: int, h: int, radius: float, step: int = STEP,
+         part: Optional[Tuple[int, int]] = None) -> QImage:
     """The pane ``w`` x ``h`` at ``sx, sy`` on the virtual screen, looking
     through its rim at ``planes``: the clear desktop as (3, H, W) uint8 red,
     green and blue, kept at 1/``scale`` size with its top-left at ``origin``.
 
     Returns an opaque image of the pane on a ``step`` px grid - draw it scaled
     to ``w`` x ``h`` - corners and all; the caller clips it. A coarser step is
-    for a pane on the move, where the detail it loses can't be seen."""
+    for a pane on the move, where the detail it loses can't be seen. ``part``:
+    only the columns between those two, px from the pane's left."""
     f = field(w, h, radius, step)
     ex, ey = sx - origin[0], sy - origin[1]
+    if part is not None:
+        f = _slice(f.w, f.h, radius, f.step, int(part[0]), int(part[1]))
+        ex += max(0, int(part[0]) // f.step) * f.step
     # Each point's place, in the copy's pixels.
     gx = (np.arange(f.cols, dtype=np.float32) * f.step + f.step / 2.0 + ex) / scale - 0.5
     gy = (np.arange(f.rows, dtype=np.float32) * f.step + f.step / 2.0 + ey) / scale - 0.5

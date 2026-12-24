@@ -487,13 +487,15 @@ class LiveGlass:
     def frost_ahead(self, sx, sy, w, h):
         return None if self._patch(sx, sy, w, h) is not None else self.base.frost_ahead(sx, sy, w, h)
 
-    def bend(self, sx, sy, w, h, radius, step=None):
-        patch = self._patch(sx, sy, w, h)
+    def bend(self, sx, sy, w, h, radius, step=None, part=None):
+        # A part is all that is looked at, wherever the rest of the pane falls.
+        patch = self._patch(sx, sy, w, h) if part is None else \
+            self._patch(sx + part[0], sy, part[1] - part[0], h)
         if patch is None or patch.planes is None:
-            return self.base.bend(sx, sy, w, h, radius, step)
+            return self.base.bend(sx, sy, w, h, radius, step, part)
         from . import lens
         w, h = int(round(w)), int(round(h))
-        if step is None:
+        if step is None and part is None:
             # A pane at rest: bent ahead on the capture thread from the next
             # capture on, and taken from there once it has been.
             key = (int(sx), int(sy), w, h, float(radius))
@@ -503,7 +505,7 @@ class LiveGlass:
                 return done
         step = int(step or lens.STEP)
         return lens.bend(patch.planes, _glass.CLEAR_SCALE, (patch.rect.x(), patch.rect.y()),
-                         int(sx), int(sy), w, h, radius, step)
+                         int(sx), int(sy), w, h, radius, step, part)
 
     def rim(self, w, h, radius, dark):
         return self.base.rim(w, h, radius, dark)

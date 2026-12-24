@@ -354,6 +354,62 @@ def _paint_liquid(p, cap, radius, glass, area, x, y, owner, coarse):
     return True
 
 
+def _paint_pinned(p, cap, radius, s, glass, area, x, y, owner, span):
+    """Liquid glass for a capsule whose ends move, with the picture in it held
+    still: only the ends pass over it.
+
+    One pane as long as the capsule can get, ``span`` (its left and right in
+    the window), is bent where it stands and doesn't move. Over it go the
+    capsule's two ends, each cut from the same pane slid to where that end is,
+    fading into the fixed one past the bend. Bending the whole capsule afresh
+    for each width, coarsely and squeezed to fit as _paint_liquid does, let the
+    picture slide about in it by several pixels, most of all with the pointer
+    on the first or last app, where an end moves with every step."""
+    if not getattr(glass, "ready", False):
+        return False
+    top, h = round(cap.y()), round(cap.height())
+    left, right, wide = round(cap.x()), round(cap.x() + cap.width()), span[1] - span[0]
+    ox, sy = round(x - area.left()), round(y - area.top()) + top
+    solid, end = round(40 * s), round(56 * s)
+    kept = owner.__dict__.setdefault("_pinned", {})
+
+    def pane(slot, at, part):
+        """A pane whose left is ``at``, kept until what it shows changes."""
+        where = (ox + at + (part[0] if part else 0), sy, part[1] - part[0] if part else wide, h)
+        key = (id(glass), at, ox, sy, wide, h, radius, part)
+        old = kept.get(slot)
+        if old is not None and old[0] == key and (
+                old[1] == glass.generation or not glass.changed_since(old[1], where)):
+            kept[slot] = (key, glass.generation, old[2])
+            return old[2]
+        seen = glass.generation
+        # The ends a pixel at a time: on a coarser grid the picture would
+        # shift within it as an end moved by single pixels.
+        img = glass.bend(ox + at, sy, wide, h, radius, step=1 if part else None, part=part)
+        if img is not None and part:
+            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            fade = QLinearGradient(solid, 0, end, 0) if not part[0] else \
+                QLinearGradient(end - solid, 0, 0, 0)
+            fade.setColorAt(0.0, QColor(0, 0, 0, 255))
+            fade.setColorAt(1.0, QColor(0, 0, 0, 0))
+            q = QPainter(img)
+            q.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            q.fillRect(img.rect(), fade)
+            q.end()
+        if img is not None:
+            kept[slot] = (key, seen, img)
+        return img
+
+    parts = [(span[0], wide, pane("whole", span[0], None)),
+             (left, end, pane("left", left, (0, end))),
+             (right - end, end, pane("right", right - wide, (wide - end, wide)))]
+    if any(img is None for _, _, img in parts):
+        return False
+    for at, w, img in parts:
+        p.drawImage(QRectF(at, top, w, h), img)
+    return True
+
+
 def _paint_rim(p, cap, radius, dark, glass, sliced):
     """The lit rim round the capsule. Sliced, while it changes width: its two
     ends from the rim of a short capsule, the straight run between stretched
@@ -372,7 +428,7 @@ def _paint_rim(p, cap, radius, dark, glass, sliced):
 
 
 def paint_material(p, cap, s, pal, board, tint, area, x, y, owner=None, coarse=False,
-                   source=None):
+                   source=None, span=None):
     """The dock's capsule - its shadow, glass or matte fill, and its light - in
     a window whose whole rect is area, at x, y on the screen. The music menu
     draws itself with this too, so the two match exactly.
@@ -380,6 +436,8 @@ def paint_material(p, cap, s, pal, board, tint, area, x, y, owner=None, coarse=F
     The glass is liquid (see lens.py), kept on ``owner``, when the board's
     glass can bend: a lit rim, like the cards'. Otherwise frosted, with a sheen
     and a hairline. ``coarse`` while the capsule changes size every frame.
+    ``span``: the furthest its two ends go, for one that swells and settles all
+    the time; what is in its glass then keeps still as they move.
     ``source`` stands in for the board's glass: the dock's LiveGlass, which
     shows the windows behind it (behind.py)."""
     state = board.state
@@ -392,7 +450,9 @@ def paint_material(p, cap, s, pal, board, tint, area, x, y, owner=None, coarse=F
     glass = state.dock_style == "glass"
     liquid = False
     if glass:
-        liquid = _paint_liquid(p, cap, radius, source, area, x, y, owner, coarse)
+        liquid = _paint_pinned(p, cap, radius, s, source, area, x, y, owner, span) \
+            if span is not None else \
+            _paint_liquid(p, cap, radius, source, area, x, y, owner, coarse)
         drew = liquid or source.paint_into(p, area, x, y)
         tint.setAlpha(max(70, min(225, state.glass_tint)) if drew else 235)
     p.fillPath(path, tint)
@@ -406,7 +466,7 @@ def paint_material(p, cap, s, pal, board, tint, area, x, y, owner=None, coarse=F
     p.setBrush(Qt.NoBrush)
     if liquid:
         # The edge catching a light from the top left, as on the cards.
-        _paint_rim(p, cap, radius, pal.dark, source, sliced=coarse)
+        _paint_rim(p, cap, radius, pal.dark, source, sliced=coarse or span is not None)
         return
     if glass:
         # A hairline that catches that light along the top edge.
@@ -751,7 +811,6 @@ class GlassDock(QWidget):
         self._swell_at = self._still_at = 0.0
         self._swell_tick = Ticker(self._swell_step)
         self._base = self._base_key = None      # the dock without its row, kept as it swells
-        self._base_coarse = False
         self._row_layer = None        # the row alone, to go over the neon while magnified
         self._pixmaps = {}            # picture key -> (QImage cacheKey, QPixmap)
         self._art = {}                # (art id, px) -> QPixmap: the two a cross-fade needs
@@ -1425,8 +1484,6 @@ class GlassDock(QWidget):
         elif now - self._still_at > 0.12:
             # Still for a moment, not just between two reports of the mouse.
             self._swell_tick.stop()
-            if self._base_coarse:
-                self.invalidate()           # its glass on the fine grid again
 
     def _sync_neon(self):
         """The neon only animates while it shows, moves, and the dock is up."""
@@ -1843,12 +1900,13 @@ class GlassDock(QWidget):
         x, y = self._glass_at or (self.x(), self.y())
         # While the row grows or shrinks the capsule is a new width every frame,
         # so its glass is bent on the coarse grid until it settles (_grown).
-        # The same goes for a row swelling under the pointer (_swell_step).
-        growing = self._base_coarse = self._grow.state() == QAbstractAnimation.Running or \
-            self._swell_tick.isActive()
+        growing = self._grow.state() == QAbstractAnimation.Running
+        # One that magnifies changes width all the time: its glass is pinned.
+        edge = round(SIDE * self._s)
+        span = (edge, self.width() - edge) if self._magnifies() else None
         paint_material(p, self._capsule, self._s, self._pal, self.board, tint,
                        QRectF(0, 0, self.width(), self.height()), x, y,
-                       owner=self, coarse=growing, source=self._through)
+                       owner=self, coarse=growing, source=self._through, span=span)
 
     def _plate(self, p, ident, rect, active=False, radius=10):
         dark = self._pal.dark

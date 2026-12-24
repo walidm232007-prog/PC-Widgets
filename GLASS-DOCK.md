@@ -107,10 +107,14 @@ in Settings or the dock's right-click menu, turns it off.
   in an icon's corner still reaches the icon.
 - **The dock without its row is kept** (`_base`) and only drawn again when its
   width changes, which it does as the row swells and settles. About 1 ms a
-  frame along the row and 3 while it swells. While it moves the glass is bent
-  on the coarse grid, as when an app opens into the row, and finely again once
-  it has been still for a moment. The neon is worked out once, for the capsule
+  frame along the row and 3 while it swells. The neon is worked out once, for the capsule
   at rest, and stretched between its ends; it runs behind the raised icons.
+- **The picture in the glass keeps still** while the dock's ends move over it
+  (`_paint_pinned`): one pane as long as the dock can get is bent once and stays
+  put, and only the two ends are bent again where they now are. At first the
+  whole capsule was bent for each new width, squeezed a little to fit, and what
+  was behind the dock looked as if it slid, most of all at the first and last
+  apps.
 - **Icons are read twice**, at 32 px and at 64, so they stay sharp both ways. A
   window's own icon has no larger version and is scaled up.
 - With Windows' animation effects off, it grows and settles at once.

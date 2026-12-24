@@ -349,9 +349,9 @@ def count_bends(glass):
     """Wraps the glass's bend to record each one: (width, height, step)."""
     bends, real = [], glass.bend
 
-    def counted(sx, sy, w, h, radius, step=None):
+    def counted(sx, sy, w, h, radius, step=None, part=None):
         bends.append((w, h, step))
-        return real(sx, sy, w, h, radius, step)
+        return real(sx, sy, w, h, radius, step, part)
     glass.bend = counted
     return bends
 
@@ -396,7 +396,8 @@ def check_magnify(app, out, board):
     state = board.state
     state.dock_style, state.dock_magnify = "glass", True
     state.dock_neon_motion = "static"           # running round, no two pictures match
-    motion = dockmod.winapi.animations_enabled
+    motion, minute = dockmod.winapi.animations_enabled, dockmod._time
+    dockmod._time = lambda: "12:34 PM"          # nor if the clock moves on meanwhile
     dockmod.winapi.animations_enabled = lambda: True
     dock = GlassDock(board, preview=True)
     dock._can_magnify = True
@@ -518,6 +519,53 @@ def check_magnify(app, out, board):
         settle()
         assert max(dock._scale, key=dock._scale.get) == last
 
+        # The picture behind it keeps still while the dock's ends move over it:
+        # what is inside, past an end's own bend, is the same in every frame.
+        import numpy as np
+        settle()
+
+        def glass():
+            img = QImage(dock.size(), QImage.Format_RGB32)
+            img.fill(QColor("black"))
+            q = QPainter(img)
+            dockmod.paint_material(q, dock._capsule, dock._s, dock.board.palette, dock.board,
+                                   QColor(0, 0, 0), QRectF(dock.rect()), dock.x(), dock.y(),
+                                   owner=dock, source=dock._through,
+                                   span=(dockmod.SIDE, dock.width() - dockmod.SIDE))
+            q.end()
+            return np.frombuffer(img.constBits(), np.uint8).reshape(
+                img.height(), img.width(), 4)[..., :3].astype(int).copy()
+
+        for ident in (row[0], row[-1]):
+            for deep, allowed in ((58, 0), (30, 24)):
+                shots, caps = [], []
+                for i in range(24):
+                    dock._rise = 1.0
+                    dock._point = rest[ident].left() + rest[ident].width() * i / 23
+                    dock._bend_row()
+                    shots.append(glass())
+                    caps.append(dock._capsule)
+                assert len({(c.left(), c.right()) for c in caps}) > 5, "its ends never moved"
+                a = round(max(c.left() for c in caps)) + deep
+                b = round(min(c.right() for c in caps)) - deep
+                inside = slice(round(caps[0].top()) + 3, round(caps[0].bottom()) - 3)
+                worst = max(int(abs(f[inside, a:b] - shots[0][inside, a:b]).max()) for f in shots)
+                assert shots[0][inside, a:b].std() > 2, "nothing behind the glass to see move"
+                assert worst <= allowed, f"the picture behind moved with the dock's end ({worst}, {deep})"
+
+        # Over a window, an end is bent from the capture of it, though the pane
+        # that end is cut from reaches past what was captured.
+        from widgets.core import behind
+        strip = QRect(100, 900, 1016, 80)
+        planes = np.zeros((3, 40, 508), np.uint8)
+        planes[0] = planes[2] = 255
+        seen = SimpleNamespace(rect=strip, planes=planes, bent={}, generation=1,
+                               holds=lambda x, y, w, h: strip.contains(QRect(x, y, w, h)))
+        over = behind.LiveGlass(SimpleNamespace(patch=seen, base=board.glass, want=lambda key: None))
+        end = over.bend(60, 910, 1000, 52, 12, step=1, part=(944, 1000))
+        assert end.width() == 56 and end.pixelColor(28, 26) == QColor(255, 0, 255), \
+            "the dock's end showed the wallpaper over a window"
+
         # What a frame costs: running along the row, and while the ends move.
         def cost(step):
             spent = []
@@ -550,7 +598,7 @@ def check_magnify(app, out, board):
         move(rest[row[4]].center().x(), y0)
         assert not dock._swell_tick.isActive() and not dock._scale
     finally:
-        dockmod.winapi.animations_enabled = motion
+        dockmod.winapi.animations_enabled, dockmod._time = motion, minute
         dock.close()
         state.dock_magnify, state.dock_magnify_size, state.dock_neon = True, 160, False
         state.dock_neon_motion = "circulate"
@@ -564,7 +612,7 @@ def check_magnify(app, out, board):
     p.end()
     assert strip.save(str(out / "magnify.png"))
     print(f"PASS: the row swells round the pointer at every size - largest under it and still "
-          f"under it, nothing overlapping, the dock's ends still as it runs along - raised icons "
+          f"under it, nothing overlapping, the dock's ends still as it runs along, the picture behind still as they move - raised icons "
           f"take clicks and the air beside them doesn't, and it settles back to the pixel "
           f"({running:.1f} ms a frame along the row, {growing:.1f} as it swells)")
 
