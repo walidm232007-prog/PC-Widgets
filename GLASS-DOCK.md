@@ -6,8 +6,8 @@ apps in the middle, and Windows' own controls at the right. It starts off, so
 updating PC Widgets doesn't change an existing desktop.
 
 The capsule is 52 px tall inside a 64 px window (the rest is the floating gap
-and room for its shadow), scaled with the display, and exactly as wide as what
-is in it. App icons are 32 px - the size Windows draws them, so they come out
+and room for its shadow; more while icons can magnify), scaled with the
+display, and as wide as what is in it. App icons are 32 px - the size Windows draws them, so they come out
 sharp rather than resampled. The first version drew them at about 23 px through
 a scaled painter with no smoothing, which is why they looked jagged.
 
@@ -86,6 +86,34 @@ Its rim is built from the two ends of a short capsule's rim with one column
 stretched between them, which is exact, since a straight edge is lit the
 same all along. Working out a rim for every frame's width cost 5 ms, a whole
 200 Hz frame. Once the row settles, the dock is bent in full again.
+
+## Magnification
+
+The row swells round the pointer the way the Mac's Dock does: the icon under it
+grows to **Magnified size** (120 to 200%, 160 to start with), its neighbours
+less the further off they are, up to two and a half buttons away. Start and the
+apps swell; the music and Windows' controls only move over. **Magnification**,
+in Settings or the dock's right-click menu, turns it off.
+
+- **Where everything goes** follows from where the pointer is along the row *at
+  rest* (`_bend_row`). Each point of the row moves away from the pointer by the
+  swelling between the two, and the point under the pointer doesn't move. So
+  the icon under it is the one that was there, nothing chases its own tail, and
+  along the middle of the row the dock's two ends hold still.
+- **The window doesn't change size**; it is always as much taller and wider
+  than the capsule as the row may need. A clear pixel of a layered window gives
+  its click to what is behind it, so that room takes none. The box round a
+  raised icon is filled at an alpha of 1, invisible but not clear, so a click
+  in an icon's corner still reaches the icon.
+- **The dock without its row is kept** (`_base`) and only drawn again when its
+  width changes, which it does as the row swells and settles. About 1 ms a
+  frame along the row and 3 while it swells. While it moves the glass is bent
+  on the coarse grid, as when an app opens into the row, and finely again once
+  it has been still for a moment. The neon is worked out once, for the capsule
+  at rest, and stretched between its ends; it runs behind the raised icons.
+- **Icons are read twice**, at 32 px and at 64, so they stay sharp both ways. A
+  window's own icon has no larger version and is scaled up.
+- With Windows' animation effects off, it grows and settles at once.
 
 ## Neon outline
 

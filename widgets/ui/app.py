@@ -49,7 +49,7 @@ from ..core.palette import ACCENTS, button_fill
 from . import cropper, previews, theme
 from .chrome import Chrome
 from .theme import (
-    Button, Cached, Group, IconTile, SearchField, Segmented, Swatch, SwatchRow,
+    Button, Cached, Group, IconTile, SearchField, Segmented, Slider, Swatch, SwatchRow,
     Switch, Text, TextField, ease_to, eased, glyph, hints, keycap_width,
     paint_keycap, paint_shadow, paint_surface, rounded, running, smooth,
 )
@@ -1697,6 +1697,16 @@ class SettingsPage(QWidget):
         dock.add(setting_row("halfcircle", "#bf5af2", "Dock colour",
                              "Choose a tint or solid fill. Right-click the dock to reset.",
                              Button("Choose…", "secondary", slot=self._dock_colour)), self.INSET)
+        self.dock_magnify = Switch()
+        self.dock_magnify.toggled.connect(self._set_magnify)
+        dock.add(setting_row("search", "#30d158", "Magnification",
+                             "Apps grow under the pointer, like the Dock on a Mac.",
+                             self.dock_magnify), self.INSET)
+        self.dock_magnify_size = Slider(120, 200, 5)
+        self.dock_magnify_size.changed.connect(lambda v: board.set_dock("magnify_size", v))
+        dock.add(setting_row("sliders", "#ff9f0a", "Magnified size",
+                             "How large the app under the pointer gets.",
+                             self.dock_magnify_size), self.INSET)
         self.dock_music = Segmented((("left", "Left"), ("right", "Right")))
         self.dock_music.changed.connect(lambda v: board.set_dock("music_side", v))
         dock.add(setting_row("sliders", "#30b0c7", "Music position",
@@ -1823,6 +1833,9 @@ class SettingsPage(QWidget):
         self.dock_enabled.set_quietly(s.dock_enabled)
         self.dock_style.set_current(s.dock_style)
         self.dock_see_through.set_quietly(s.dock_see_through)
+        self.dock_magnify.set_quietly(s.dock_magnify)
+        self.dock_magnify_size.set_current(s.dock_magnify_size)
+        self.dock_magnify_size.setEnabled(s.dock_magnify)
         self.dock_music.set_current(s.dock_music_side)
         self.dock_replace.set_quietly(s.dock_replace_taskbar)
         self.dock_neon.set_quietly(s.dock_neon)
@@ -1840,6 +1853,10 @@ class SettingsPage(QWidget):
         self._sync_updates()
 
     # -- actions --------------------------------------------------------- #
+    def _set_magnify(self, on: bool) -> None:
+        self.win.board.set_dock("magnify", on)
+        self.dock_magnify_size.setEnabled(on)       # no size to pick while it's off
+
     def _dock_colour(self) -> None:
         if self.win.board.dock is not None:
             self.win.board.dock.choose_color()

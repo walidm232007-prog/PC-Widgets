@@ -16,6 +16,7 @@ import os
 import threading
 import time
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -44,6 +45,8 @@ LOGO = 23           # the Start logo: two 11 px tiles and a 1 px gap at 100%
 SEP = 17            # a hairline and the room either side of it
 MUSIC_WIDE, MUSIC_NARROW = 216, 80
 BARS = 5            # the visualiser's bands, 3 px wide and 2 px apart
+REACH = 2.5         # magnified: how many buttons away the pointer is still felt
+SWELL_MS = 130      # the row swelling as the pointer arrives, or settling as it goes
 ROW_MS = 260        # an app opening into the row, or closing out of it
 ART_FADE_MS = 420   # one cover dissolving into the next, as on the Now Playing widget
 NEON_FPS = 60       # the neon's cap; everything that moves runs at the display's rate
@@ -458,6 +461,7 @@ class Snapshot:
     names: dict = field(default_factory=dict)       # app key -> what Start calls it
     launch: dict = field(default_factory=dict)     # app key -> what opens another one
     icons: dict = field(default_factory=dict)       # app key or pin target -> QImage
+    large: dict = field(default_factory=dict)       # the same at twice the size, to magnify
     network: str = "ethernet"
     speakers: Optional[tuple] = None                # (level 0..1, muted)
     battery: object = None
@@ -469,6 +473,8 @@ class Snapshot:
                 sorted(self.pins.items()), sorted(self.names.items()),
                 sorted((k, v.cacheKey() if v is not None else 0)
                        for k, v in self.icons.items()),
+                sorted((k, v.cacheKey() if v is not None else 0)
+                       for k, v in self.large.items()),
                 self.network, self.speakers,
                 (bat.present, bat.percent, bat.charging) if bat else None)
 
@@ -489,9 +495,11 @@ class Watcher(QObject):
         self.own = own_aumid
         self.pins: list = []
         self.px = ICON
+        self.large = False          # read the pictures at twice the size as well
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._icons: dict = {}      # (key, px) -> QImage or None
+        self._window: set = set()   # the slots whose picture is the window's own icon
         self._tried: dict = {}      # (key, px) -> when that picture was last asked for
         self._names: dict = {}
         self._launch: dict = {}
@@ -551,6 +559,8 @@ class Watcher(QObject):
             snap.names[key] = self._name(key, aumid, program, target)
             snap.launch[key] = target
             snap.icons[target] = self._picture(target, px, aumid=aumid, file=target)
+            if self.large:
+                snap.large[target] = self._picture(target, 2 * px, aumid=aumid, file=target)
         me = os.getpid()
         fronts = {}
         for t in tasks:
@@ -562,6 +572,10 @@ class Watcher(QObject):
             if self._launch.get(key):
                 snap.launch[key] = self._launch[key]
             snap.icons[key] = self._picture(key, px, aumid=t.aumid, hwnd=t.hwnd, file=t.path)
+            # A window's own icon has no larger one to ask for, and the
+            # program's may be another picture: a web app's window is Chrome.
+            if self.large and (key, px) not in self._window:
+                snap.large[key] = self._picture(key, 2 * px, aumid=t.aumid, file=t.path)
         return snap
 
     def _name(self, key, aumid, program, target="", title=""):
@@ -591,18 +605,21 @@ class Watcher(QObject):
                                     now - self._tried[slot] < 10.0):
             return self._icons[slot]
         img = shell.shell_image("shell:AppsFolder\\" + aumid, px) if aumid else None
-        small = None
+        small, from_window = None, False
         if img is None and hwnd:
             small = shell.window_icon(hwnd)
             if small is not None and small.width() >= px * 0.75:
-                img, small = small, None
+                img, small, from_window = small, None, True
         if img is None and file and not file.lower().endswith("applicationframehost.exe"):
             img = shell.shell_image(file, px)
         if img is None:
-            img = small
+            img, from_window = small, small is not None
         if len(self._icons) > 256:
             self._icons.clear()
             self._tried.clear()
+            self._window.clear()
+        # Whether the picture is the window's, whichever way it was settled on.
+        (self._window.add if from_window and img is not None else self._window.discard)(slot)
         self._icons[slot], self._tried[slot] = img, now
         return img
 
@@ -719,6 +736,23 @@ class GlassDock(QWidget):
         self._capsule = QRectF()
         self._bars = QRectF()
         self._music_wide = True
+        # Magnification: the row as laid out at rest, and how far it has
+        # swelled round the pointer (_bend_row makes _items and the rest of the
+        # drawn layout from the two).
+        self._can_magnify = not preview
+        self._rest = None             # (items, seps, capsule, bars, the row's two ends)
+        self._scale = {}              # id -> how large it is drawn, for those magnified
+        self._spread = (0, 0)         # how far the capsule has grown, left and right
+        self._over_row = False
+        self._point = 0.0             # where along the row the pointer is, or last was
+        self._slip = 0.0              # what is left of a jump to where it came back in
+        self._rise = 0.0              # 0..1, linear in time; _swell eases it
+        self._bent = None             # what the row was last bent for
+        self._swell_at = self._still_at = 0.0
+        self._swell_tick = Ticker(self._swell_step)
+        self._base = self._base_key = None      # the dock without its row, kept as it swells
+        self._base_coarse = False
+        self._row_layer = None        # the row alone, to go over the neon while magnified
         self._pixmaps = {}            # picture key -> (QImage cacheKey, QPixmap)
         self._art = {}                # (art id, px) -> QPixmap: the two a cross-fade needs
         # Cover cross-fade, as the Now Playing widget does it: the outgoing
@@ -791,7 +825,7 @@ class GlassDock(QWidget):
 
     # -- lifecycle -------------------------------------------------------- #
     def invalidate(self):
-        self._static = None
+        self._static = self._base = None
         self._neon_img = None
         self.update()
 
@@ -824,6 +858,9 @@ class GlassDock(QWidget):
         if not self._running:
             self._start()
         self._watcher.pins = list(self.board.state.dock_pins)
+        self._watcher.large = self._magnifies()
+        if not self._magnifies():
+            self._settle_row()
         self._poke()
         self._rebuild()
         self._fonts = None
@@ -848,6 +885,7 @@ class GlassDock(QWidget):
         self._watcher = Watcher(shell.own_aumid())
         self._watcher.px = round(ICON * self._s)
         self._watcher.pins = list(self.board.state.dock_pins)
+        self._watcher.large = self._magnifies()
         self._watcher.ready.connect(self._apply)
         self._watcher.start()
         try:
@@ -872,6 +910,7 @@ class GlassDock(QWidget):
         self._row_key, self._fading = None, {}    # the next layout starts settled
         self.hide_previews()
         self.close_music()
+        self._settle_row()
         self._auto, self._up = False, True
         self.hide()
         if self._workarea is not None:
@@ -1059,6 +1098,8 @@ class GlassDock(QWidget):
             self.show()
             if self._listening:
                 self._frame.start()
+        if self._over_row and not self.geometry().contains(*shell.cursor()[:2]):
+            self._leave_row()               # it left without Windows saying so
         self._sync_neon()
         self._sync_behind()
         self._stay_on_top()
@@ -1159,6 +1200,7 @@ class GlassDock(QWidget):
         self.hide_previews()
         self.close_music()
         self._slider.stop()
+        self._settle_row()
         self._glass_at = None
         self._up = True
         self.hide()
@@ -1175,6 +1217,7 @@ class GlassDock(QWidget):
         rect = self._target(screen)
         below = screen.geometry().y() + screen.geometry().height()
         if not up:
+            self._settle_row()
             self.hide_previews()
             self.close_music()
         self._slider.stop()
@@ -1247,7 +1290,143 @@ class GlassDock(QWidget):
             self._slide(False)
 
     def _top(self):
-        return NEON_TOP if self.board.state.dock_neon else TOP
+        """Room above the capsule: for its shadow, a neon glow, and an icon
+        magnified as far as it goes - no more than each needs."""
+        top = NEON_TOP if self.board.state.dock_neon else TOP
+        return max(top, self._headroom() + 2) if self._magnifies() else top
+
+    # -- magnification ---------------------------------------------------- #
+    # The row swells round the pointer the way the Mac's Dock does: the button
+    # under it largest, its neighbours less, pushed aside to make room, and the
+    # dock a little longer for it. Everything follows from where the pointer is
+    # along the row at rest. Each point of the row moves away from the pointer
+    # by the swelling between the two, and the point under the pointer stays
+    # put - so the button under it is the one that was there, a click lands
+    # where it looks, and running along the row the dock's ends hold still.
+    def _magnifies(self):
+        return self._can_magnify and self.board.state.dock_magnify
+
+    def _gain(self):
+        """How much larger than usual the button under the pointer gets."""
+        return max(1.0, min(2.0, self.board.state.dock_magnify_size / 100.0)) - 1.0
+
+    def _headroom(self):
+        """How far above the capsule a fully magnified icon stands, in 100%
+        units. Icons grow up from their own bottom edge."""
+        return max(0, math.ceil(ICON * self._gain() - (BAR_H - ICON) / 2))
+
+    def _panels_top(self):
+        """The screen line the dock's window previews rise from."""
+        lift = round(self._headroom() * self._s) if self._magnifies() else 0
+        return self.y() + self._capsule.top() - lift
+
+    def _bend_row(self):
+        """Work out the drawn layout from the one at rest."""
+        if self._rest is None:
+            return
+        items, seps, capsule, bars, (left, right) = self._rest
+        t = self._rise
+        gain = self._gain() * t * t * (3.0 - 2.0 * t) if self._magnifies() else 0.0
+        at = max(left, min(right, self._point + self._slip))
+        self._bent = (gain, at)
+        if gain <= 0.0005:
+            self._scale, self._spread = {}, (0, 0)
+            self._items, self._seps = items, seps
+            self._capsule, self._bars = capsule, bars
+            return
+        reach = REACH * PLATE * self._s
+
+        def moved(x):
+            d = max(-reach, min(reach, x - at))
+            return x + gain * (d / 2 + reach / (2 * math.pi) * math.sin(math.pi * d / reach))
+
+        # The two ends in whole pixels, or the type beyond them would shimmer.
+        a, b = round(left - moved(left)), round(moved(right) - right)
+        self._scale, self._spread = {}, (a, b)
+        shift = lambda x: -a if x < left else b if x >= right else 0
+        self._items = []
+        for ident, r, payload in items:
+            if _in_row(ident):
+                x0, x1 = moved(r.left()), moved(r.right())
+                d = min(1.0, abs(r.center().x() - at) / reach)
+                self._scale[ident] = 1.0 + gain * math.cos(math.pi * d / 2) ** 2
+                self._items.append((ident, QRectF(x0, r.y(), x1 - x0, r.height()), payload))
+            else:
+                self._items.append((ident, r.translated(shift(r.center().x()), 0), payload))
+        self._seps = [x + shift(x) for x in seps]
+        self._capsule = capsule.adjusted(-a, 0, b, 0)
+        self._bars = bars.translated(shift(bars.center().x()), 0)
+
+    def _raised(self, ident, rect):
+        """A button with the part of its icon standing above the capsule."""
+        size = self._scale.get(ident, 1.0)
+        top = rect.center().y() + ICON * self._s * (0.5 - size)
+        return rect.adjusted(0, min(0.0, top - rect.top()), 0, 0)
+
+    def _on_row(self, pos):
+        """Whether the pointer is along the row: anywhere in the capsule's
+        height, between the buttons too, or on an icon standing above it."""
+        if self._rest is None:
+            return False
+        left, right = self._rest[4]
+        if not left <= pos.x() < right or pos.y() > self._capsule.bottom():
+            return False
+        return pos.y() >= self._capsule.top() or any(
+            self._raised(i, r).contains(pos) for i, r, _ in self._items if i in self._scale)
+
+    def _follow_pointer(self, pos):
+        if not self._magnifies() or not self._on_row(pos):
+            if self._over_row:
+                self._leave_row()
+            return
+        if not self._over_row:
+            self._over_row = True
+            # Back before the row had settled, somewhere else along it: slide
+            # over there rather than jump.
+            self._slip = self._point + self._slip - pos.x() if self._rise > 0.0 else 0.0
+        self._point = pos.x()
+        self._swell()
+
+    def _leave_row(self):
+        self._over_row = False
+        self._swell()
+
+    def _swell(self):
+        if not self._swell_tick.isActive():
+            self._swell_at = self._still_at = time.perf_counter()
+            self._swell_tick.start()
+
+    def _settle_row(self):
+        """At rest at once: the dock is going, or no longer magnifies."""
+        self._swell_tick.stop()
+        self._over_row, self._rise, self._slip = False, 0.0, 0.0
+        if self._scale:
+            self._bend_row()
+            self.invalidate()
+
+    def _swell_step(self):
+        now = time.perf_counter()
+        dt, self._swell_at = min(0.05, now - self._swell_at), now
+        goal = 1.0 if self._over_row else 0.0
+        step = dt * 1000.0 / SWELL_MS if winapi.animations_enabled() else 1.0
+        self._rise = min(goal, self._rise + step) if goal > self._rise else \
+            max(goal, self._rise - step)
+        self._slip *= math.exp(-dt / 0.04)
+        if abs(self._slip) < 0.3 or not self._rise:
+            self._slip = 0.0
+        was, spread = self._bent, self._spread
+        self._bend_row()
+        if self._bent != was:
+            self._still_at = now
+            self._static = None
+            if self._spread != spread:
+                self._base = None
+            self.update()
+        elif now - self._still_at > 0.12:
+            # Still for a moment, not just between two reports of the mouse.
+            self._swell_tick.stop()
+            if self._base_coarse:
+                self.invalidate()           # its glass on the fine grid again
 
     def _sync_neon(self):
         """The neon only animates while it shows, moves, and the dock is up."""
@@ -1271,9 +1450,30 @@ class GlassDock(QWidget):
             return None
         if self._neon_img is None:
             self._neon_img = self._neon.frame(
-                self.size(), self._capsule, RADIUS * self._s, self._s, state.dock_neon_colors,
+                self.size(), self._rest[2], RADIUS * self._s, self._s, state.dock_neon_colors,
                 state.dock_neon_motion, state.dock_neon_strength, time.monotonic())
         return self._neon_img
+
+    def _paint_neon(self, p):
+        """The neon round the capsule. It is worked out for the capsule at
+        rest: while the row swells, the picture is drawn in three, its ends
+        moved out and the straight run between them stretched. Working the
+        glow out again for every width took longer than a frame."""
+        neon = self._neon_frame()
+        if neon is None:
+            return
+        a, b = self._spread
+        if not a and not b:
+            p.drawImage(0, 0, neon)
+            return
+        cap, end = self._rest[2], round(24 * self._s)
+        left, right = self._rest[4]
+        x0 = round(max(left, cap.left() + end))
+        x1 = round(min(right, cap.right() - end))
+        w, h = self.width(), self.height()
+        p.drawImage(QRectF(-a, 0, x0, h), neon, QRectF(0, 0, x0, h))
+        p.drawImage(QRectF(x0 - a, 0, x1 - x0 + a + b, h), neon, QRectF(x0, 0, x1 - x0, h))
+        p.drawImage(QRectF(x1 + b, 0, w - x1, h), neon, QRectF(x1, 0, w - x1, h))
 
     def _place(self, screen=None):
         screen = screen or QApplication.primaryScreen()
@@ -1386,8 +1586,10 @@ class GlassDock(QWidget):
         if limit:
             self._limit = limit
         system = self._system()
+        # Room for the row to swell into: at an end of it, half the most it grows.
+        spare = math.ceil(self._gain() * REACH * PLATE / 2) * 2 if self._magnifies() else 0
         fixed = 2 * SIDE + 2 * PAD + 2 * SEP + sum(w for _, w in system) + 2 * (len(system) - 1)
-        limit_u = (limit or (self.width() if self.preview else self._limit or 1 << 20)) / s
+        limit_u = (limit or (self.width() if self.preview else self._limit or 1 << 20)) / s - spare
         entries = list(self._entries)
         music = MUSIC_WIDE
         if fixed + music + (1 + len(entries)) * PLATE > limit_u:
@@ -1431,13 +1633,16 @@ class GlassDock(QWidget):
         for i, (ident, w) in enumerate(system):
             cursor += 2 if i else 0
             put(ident, w)
-        self._items, self._seps, self._music_wide = items, seps, music == MUSIC_WIDE
-        self._capsule = QRectF(round(ox + SIDE * s), round(top * s),
+        self._music_wide = music == MUSIC_WIDE
+        capsule = QRectF(round(ox + SIDE * s), round(top * s),
                                width - 2 * round(SIDE * s), round(BAR_H * s))
         m = next(r for i, r, _ in items if i == "music")
         bw = round(3 * s) * BARS + round(2 * s) * (BARS - 1)
-        self._bars = QRectF(m.right() - round(10 * s) - bw, m.center().y() - 11 * s, bw, 22 * s)
-        return round(max(natural, now) * s)
+        bars = QRectF(m.right() - round(10 * s) - bw, m.center().y() - 11 * s, bw, 22 * s)
+        line = [r for i, r, _ in items if _in_row(i)]
+        self._rest = (items, seps, capsule, bars, (line[0].left(), line[-1].right()))
+        self._bend_row()
+        return round((max(natural, now) + spare) * s)
 
     def _merge_row(self, row):
         """The row as drawn: (id, payload, presence) for each slot.
@@ -1515,18 +1720,24 @@ class GlassDock(QWidget):
         # one included - the ramp has stopped by the time that one paints.
         fade = self._art_fade.value
         if self._static is None or self._static.size() != self.size() or fade != self._static_fade:
-            self._static_fade = fade
+            if fade != self._static_fade:
+                self._static_fade, self._base = fade, None      # the cover is in the base
             self._static = self._render()
         p = QPainter(self)
         old = self._glass_from
         if old is not None and self._glass_fade.value < 1.0 and old.size() == self._static.size():
             p.drawImage(0, 0, self._glass_blend(old, self._glass_fade.value))
+            self._paint_neon(p)
+        elif self._scale and self.board.state.dock_neon:
+            # The outline runs behind the icons standing above it.
+            self._glass_from = None
+            p.drawImage(0, 0, self._base)
+            self._paint_neon(p)
+            p.drawPixmap(0, 0, self._row_pixmap())
         else:
             self._glass_from = None
             p.drawPixmap(0, 0, self._static)
-        neon = self._neon_frame()
-        if neon is not None:
-            p.drawImage(0, 0, neon)
+            self._paint_neon(p)
         if self._np.available and not self._bars.isEmpty():
             self._paint_bars(p)
         p.end()
@@ -1556,6 +1767,32 @@ class GlassDock(QWidget):
         return out
 
     def _render(self) -> QPixmap:
+        """The dock whole: its row drawn over the rest of it, which is kept, so
+        a row swelling under the pointer costs little more than its icons."""
+        if self._base is None or self._base.size() != self.size():
+            self._base = self._render_base()
+        if self._base.isNull() or self._capsule.isEmpty():
+            return QPixmap.fromImage(self._base)
+        self._row_layer = None
+        return self._with_row(self._base.copy())
+
+    def _row_pixmap(self) -> QPixmap:
+        """The row by itself, for the neon to go under; drawn once per change."""
+        if self._row_layer is None:
+            clear = self._base.copy()
+            clear.fill(Qt.transparent)
+            self._row_layer = self._with_row(clear)
+        return self._row_layer
+
+    def _with_row(self, img: QImage) -> QPixmap:
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        self._paint_items(p, row=True)
+        p.end()
+        return QPixmap.fromImage(img)
+
+    def _render_base(self) -> QImage:
         # Drawn on a straight-alpha image, then converted once. On a
         # premultiplied one Qt always renders glyphs with ClearType, whatever
         # the font asks for, and on glass every letter and symbol came out with
@@ -1564,7 +1801,7 @@ class GlassDock(QWidget):
         img = QImage(self.size(), QImage.Format_ARGB32)
         img.fill(Qt.transparent)
         if img.isNull() or self._capsule.isEmpty():
-            return QPixmap.fromImage(img)
+            return img
         dpm = round(self.logicalDpiX() / 0.0254)
         img.setDotsPerMeterX(dpm)
         img.setDotsPerMeterY(dpm)
@@ -1577,7 +1814,15 @@ class GlassDock(QWidget):
         line = QColor(255, 255, 255, 40) if self._pal.dark else QColor(0, 0, 0, 30)
         for x in self._seps:
             p.fillRect(QRectF(x, self._capsule.center().y() - 12 * self._s, 1, 24 * self._s), line)
+        self._paint_items(p, row=False)
+        p.end()
+        return img
+
+    def _paint_items(self, p, row):
+        """The buttons of the row, or the others."""
         for ident, rect, payload in self._items:
+            if _in_row(ident) != row:
+                continue
             presence = self._fading.get(ident)
             if presence is None:
                 self._paint_item(p, ident, rect, payload)
@@ -1593,14 +1838,14 @@ class GlassDock(QWidget):
                 p.translate(-c)
                 self._paint_item(p, ident, full, payload)
                 p.restore()
-        p.end()
-        return QPixmap.fromImage(img)
 
     def _paint_material(self, p, tint):
         x, y = self._glass_at or (self.x(), self.y())
         # While the row grows or shrinks the capsule is a new width every frame,
         # so its glass is bent on the coarse grid until it settles (_grown).
-        growing = self._grow.state() == QAbstractAnimation.Running
+        # The same goes for a row swelling under the pointer (_swell_step).
+        growing = self._base_coarse = self._grow.state() == QAbstractAnimation.Running or \
+            self._swell_tick.isActive()
         paint_material(p, self._capsule, self._s, self._pal, self.board, tint,
                        QRectF(0, 0, self.width(), self.height()), x, y,
                        owner=self, coarse=growing, source=self._through)
@@ -1609,13 +1854,37 @@ class GlassDock(QWidget):
         dark = self._pal.dark
         if self._pressed == ident:
             fill = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 20)
-        elif self._hover == ident:
+        elif self._hover == ident and ident not in self._scale:     # its size says so
             fill = QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 14)
         elif active:
             fill = QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 9)
         else:
             return
         p.fillPath(squircle(rect, radius * self._s), fill)
+
+    @contextmanager
+    def _magnified(self, p, ident, rect):
+        """Draw a button's icon at the size it has swelled to, standing on the
+        line it stands on at rest."""
+        size = self._scale.get(ident, 1.0)
+        if size <= 1.0:
+            yield 1.0
+            return
+        whole = self._raised(ident, rect)
+        if whole.top() < self._capsule.top():
+            # Windows gives a clear pixel's click to what is behind it. An
+            # icon's corners, and the gaps between two standing side by side,
+            # are the dock's: next to nothing is drawn there, but not nothing.
+            p.fillRect(QRectF(whole.left(), whole.top(), whole.width(),
+                              self._capsule.top() - whole.top()), QColor(0, 0, 0, 1))
+        c = rect.center()
+        foot = c.y() + ICON * self._s / 2
+        p.save()
+        p.translate(c.x(), foot)
+        p.scale(size, size)
+        p.translate(-c.x(), -foot)
+        yield size
+        p.restore()
 
     def _paint_item(self, p, ident, rect, payload):
         s, pal = self._s, self._pal
@@ -1627,14 +1896,17 @@ class GlassDock(QWidget):
             active = any(t.hwnd == self._fg for t in payload.windows)
             self._plate(p, ident, rect, active)
             px = round(ICON * s)
-            box = QRectF(round(c.x() - px / 2), round(c.y() - px / 2), px, px)
-            if self._pressed == ident:
-                box = box.adjusted(2 * s, 2 * s, -2 * s, -2 * s)    # it sinks under the click
-            pm = self._picture(payload, px)
-            if pm is not None:
-                p.drawPixmap(box, pm, QRectF(pm.rect()))
-            else:
-                _letter_tile(p, box, payload.name, s, self._font_set()["letter"])
+            with self._magnified(p, ident, rect) as size:
+                x = c.x() - px / 2
+                box = QRectF(x if size > 1.0 else round(x), round(c.y() - px / 2), px, px)
+                if self._pressed == ident:
+                    box = box.adjusted(2 * s, 2 * s, -2 * s, -2 * s)    # it sinks under the click
+                pm = (self._picture(payload, 2 * px) if size > 1.0 else None) or \
+                    self._picture(payload, px)
+                if pm is not None:
+                    p.drawPixmap(box, pm, QRectF(pm.rect()))
+                else:
+                    _letter_tile(p, box, payload.name, s, self._font_set()["letter"])
             if payload.windows:
                 w = (16 if active else 6) * s
                 p.setPen(Qt.NoPen)
@@ -1646,12 +1918,14 @@ class GlassDock(QWidget):
         f = self._font_set()
         if ident == "start":
             size = LOGO * s * (0.9 if self._pressed == ident else 1.0)
-            paint_windows_logo(p, c, size)
+            with self._magnified(p, ident, rect):
+                paint_windows_logo(p, c, size)
         elif ident == "more":
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(pal.text))
-            for dx in (-6, 0, 6):
-                p.drawEllipse(QPointF(c.x() + dx * s, c.y()), 1.6 * s, 1.6 * s)
+            with self._magnified(p, ident, rect):
+                for dx in (-6, 0, 6):
+                    p.drawEllipse(QPointF(c.x() + dx * s, c.y()), 1.6 * s, 1.6 * s)
         elif ident == "tray":
             p.setFont(f["small"])
             p.setPen(QColor(pal.text))
@@ -1690,10 +1964,12 @@ class GlassDock(QWidget):
         if entry.own:
             icon = QApplication.windowIcon()
             return None if icon.isNull() else icon.pixmap(px, px)
-        img = self._snap.icons.get(entry.icon)
+        pictures = self._snap.large if px > round(ICON * self._s) else self._snap.icons
+        img = pictures.get(entry.icon)
         if img is None:
             return None
-        hit = self._pixmaps.get(entry.icon)
+        slot = (entry.icon, px)
+        hit = self._pixmaps.get(slot)
         if hit is not None and hit[0] == img.cacheKey() and hit[1].width() == px:
             return hit[1]
         if img.width() != px or img.height() != px:
@@ -1701,7 +1977,7 @@ class GlassDock(QWidget):
         pm = QPixmap.fromImage(img)
         if len(self._pixmaps) > 128:
             self._pixmaps.clear()
-        self._pixmaps[entry.icon] = (self._snap.icons[entry.icon].cacheKey(), pm)
+        self._pixmaps[slot] = (pictures[entry.icon].cacheKey(), pm)
         return pm
 
     def _paint_music(self, p, rect):
@@ -1823,19 +2099,26 @@ class GlassDock(QWidget):
     def _hit(self, pos):
         """The button under the pointer; one closing out of the row is gone."""
         current = self._row_key or ()
-        return next((item for item in self._items if item[1].contains(pos) and
+        return next((item for item in self._items if self._raised(item[0], item[1]).contains(pos) and
                      (item[0] not in self._fading or item[0] in current)), None)
 
     def mouseMoveEvent(self, event):
+        self._follow_pointer(event.position())
         hit = self._hit(event.position())
         ident = hit[0] if hit else ""
         if ident != self._hover:
-            self._hover = ident
+            was, self._hover = self._hover, ident
             self.setToolTip(self._tip(hit))
-            self.invalidate()
+            if self._magnifies() and all(not i or _in_row(i) for i in (was, ident)):
+                self._static = None         # only the row can look different
+                self.update()
+            else:
+                self.invalidate()
             self._hover_previews(hit)
 
     def leaveEvent(self, event):
+        if self._over_row:
+            self._leave_row()
         if self._hover or self._pressed:
             self._hover = self._pressed = ""
             self.invalidate()
@@ -1864,7 +2147,7 @@ class GlassDock(QWidget):
         return self._previews is not None and self._previews.up
 
     def _show_previews(self):
-        hit = next(((i, r, e) for i, r, e in self._items if i == self._hover), None)
+        hit = next(((i, r, e) for i, r, e in self._rest[0] if i == self._hover), None)
         if hit is None or not hit[0].startswith("app:") or not hit[2].windows or \
                 not self.isVisible() or not self._up:
             return
@@ -1873,19 +2156,19 @@ class GlassDock(QWidget):
             self._previews = WindowPreviews(self)
         QToolTip.hideText()
         self._previews.show_for(hit[0], hit[2], self.x() + hit[1].center().x(),
-                                self.y() + self._capsule.top())
+                                self._panels_top())
 
     def _refresh_previews(self):
         """The dock read its windows again: titles changed, or one closed."""
         if not self._previews_up():
             return
         ident = self._previews.ident
-        hit = next(((i, r, e) for i, r, e in self._items if i == ident), None)
+        hit = next(((i, r, e) for i, r, e in self._rest[0] if i == ident), None)
         if hit is None or not hit[2].windows:
             self.hide_previews()
         else:
             self._previews.show_for(ident, hit[2], self.x() + hit[1].center().x(),
-                                    self.y() + self._capsule.top())
+                                    self._panels_top())
 
     def _keep_previews(self):
         self._unpeek.stop()
@@ -1920,6 +2203,13 @@ class GlassDock(QWidget):
     def close_music(self):
         if self._music is not None:
             self._music.dismiss()
+
+    def holds(self, x, y):
+        """Whether a point of the screen is on the dock itself. Its window is
+        wider than the dock looks, for the row to swell into."""
+        return self._capsule.translated(self.x(), self.y()).contains(x, y) or any(
+            self._raised(i, r).translated(self.x(), self.y()).contains(x, y)
+            for i, r, _ in self._items if i in self._scale)
 
     def _over_panels(self, x, y):
         return any(panel is not None and panel.up and panel.geometry().contains(x, y)
@@ -2122,6 +2412,10 @@ class GlassDock(QWidget):
         menu.addAction("Choose colour…", self.choose_color)
         if state.dock_color:
             menu.addAction("Use theme colour", lambda: self.board.set_dock("color", ""))
+        grow = menu.addAction("Magnify icons")
+        grow.setCheckable(True)
+        grow.setChecked(state.dock_magnify)
+        grow.triggered.connect(lambda checked: self.board.set_dock("magnify", checked))
         side = "right" if state.dock_music_side == "left" else "left"
         menu.addAction(f"Move music to the {side}", lambda: self.board.set_dock("music_side", side))
         self._neon_menu(menu.addMenu("Neon outline"))
@@ -2288,6 +2582,11 @@ def resolve_guess(target: str):
         return shell.app_key(aumid), aumid, ""
     program = target if low.endswith(".exe") else ""
     return shell.app_key("", program) or "pin:" + low, "", program
+
+
+def _in_row(ident: str) -> bool:
+    """Start and the apps: the part of the dock that magnifies."""
+    return ident in ("start", "more") or ident.startswith("app:")
 
 
 def _time() -> str:

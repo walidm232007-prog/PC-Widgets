@@ -882,7 +882,9 @@ of one core.
 main display: music, Start, the taskbar's pins and open apps, and Windows' own
 tray, network, volume and clock. It can stand in for the taskbar, hides like
 an auto-hiding one when a window is maximised, and can carry a neon outline.
-It is off by default. `GLASS-DOCK.md` covers how each part works and why, and
+Its icons grow under the pointer, as on a Mac's Dock; **Magnification** turns
+that off and **Magnified size** sets how far.
+The dock is off by default. `GLASS-DOCK.md` covers how each part works and why, and
 `py -3.13 tools/dock_selftest.py` checks it without putting anything on screen.
 
 ## Layers
