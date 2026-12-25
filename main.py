@@ -208,6 +208,7 @@ def selftest() -> int:
     _check_due_soon(pal_mod.build("dark", "blue"))
     _check_drag_watch()
     _check_shelf_store()
+    _check_shelf_travel()
     _check_thumbs()
     _check_shelf_wiring()
     _check_island()
@@ -4271,6 +4272,224 @@ def _check_shelf_store() -> None:
           "survives a broken copy; only its own copies are ever thrown out")
 
 
+def _check_shelf_travel() -> None:
+    """Files off a USB stick are copied whole or not at all, and a file that is
+    dragged out and moved leaves the Shelf.
+
+    The stick is a folder said to be on a removable drive. The moving is done by
+    Windows itself: a folder's own drop target, the one Explorer uses, is given
+    throwaway files. The Shelf must go by what happened to the file, since a
+    move is answered with "nothing", and must never delete anything.
+    """
+    import ctypes
+    import shutil
+    import tempfile
+    import threading
+    import time
+    import uuid
+
+    from PySide6.QtCore import QCoreApplication
+
+    from widgets.core import dragwatch, oledrop, shelf, shelfcopy, store
+
+    box = tempfile.mkdtemp(prefix="pcw-travel-")
+    keep_env = {k: os.environ.get(k) for k in ("APPDATA", "LOCALAPPDATA")}
+    keep = (store._mirror_dir, store.report, dragwatch.in_temp, dragwatch.drive_kind,
+            shelfcopy.MOST, shelfcopy._copy_file)
+    app = QCoreApplication.instance() or QCoreApplication([])
+    said, thrown, shelves = [], [], []
+
+    def at(*parts, data=None):
+        path = os.path.join(box, *parts)
+        if data is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+        return path
+
+    def fake_bin(folder):
+        thrown.append(folder)
+        shutil.rmtree(folder)
+        return True
+
+    def fresh():
+        s = shelf.Shelf(discard=fake_bin)
+        s.ends = []
+        s.settled.connect(lambda _id, how: s.ends.append(how))
+        shelves.append(s)
+        return s
+
+    def until(test, what, sec=10.0):
+        end = time.monotonic() + sec
+        while not test() and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.002)
+        assert test(), what
+
+    def drop_on(folder, paths, keys=0, allowed=7):
+        """Let go of files over a folder in Explorer: its effect."""
+        ole = oledrop
+        guid = lambda s: (ctypes.c_ubyte * 16)(*uuid.UUID(s).bytes_le)
+        make = ctypes.WinDLL("shell32").SHCreateItemFromParsingName
+        make.argtypes = [ctypes.c_wchar_p] + [ctypes.c_void_p] * 3
+        item, target = ctypes.c_void_p(), ctypes.c_void_p()
+        ctypes.WinDLL("ole32").OleInitialize(None)
+        assert make(folder, None, guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"),
+                    ctypes.byref(item)) == 0
+        hr = ole._method(item, 3, ole.HRESULT, *[ctypes.c_void_p] * 4)(
+            item, None, guid("3981e225-f559-11d3-8e3a-00c04f6837d5"),
+            guid("00000122-0000-0000-c000-000000000046"), ctypes.byref(target))
+        ole.release(item)
+        assert hr == 0, "no drop target for a folder"
+        data = ole.make_data_object(paths)
+        types = [ole.HRESULT, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint64,
+                 ctypes.POINTER(ctypes.c_ulong)]
+        effect = ctypes.c_ulong(allowed)
+        ole._method(target, 3, *types)(target, data, 1 | keys, 0, ctypes.byref(effect))
+        effect = ctypes.c_ulong(allowed)
+        ole._method(target, 6, *types)(target, data, keys, 0, ctypes.byref(effect))
+        ole.release(data)
+        ole.release(target)
+        return effect.value
+
+    try:
+        os.environ["APPDATA"], os.environ["LOCALAPPDATA"] = at("roaming"), at("local")
+        store._mirror_dir = lambda: at("mirror")
+        store.report = said.append
+        dragwatch.in_temp = lambda _p: False
+        usb = at("usb")
+        dragwatch.drive_kind = lambda p: "removable" if os.path.abspath(p).startswith(usb) else "fixed"
+        root = shelf.copies_dir()
+
+        # A file, and a folder with folders in it and a file marked read-only.
+        clip = at("usb", "clip.mp4", data=os.urandom(3_000_000))
+        os.utime(clip, (1_600_000_000, 1_600_000_000))
+        at("usb", "Trip", "day 1", "a.jpg", data=b"aa")
+        locked = at("usb", "Trip", "b.txt", data=b"b")
+        os.chmod(locked, 0o444)
+        os.makedirs(at("usb", "Trip", "empty"))
+        s = fresh()
+        got = s.add_paths([clip, at("usb", "Trip")])
+        assert got.copying and [i.path for i in got.items] == [clip, at("usb", "Trip")]
+        assert s.copying(got.items[0].id) is not None and not got.items[0].copy
+        until(lambda: len(s.ends) == 2, "the copies never finished")
+        assert s.ends == ["copied", "copied"], (s.ends, said)
+        a, b = s.items
+        assert a.copy and b.copy and not a.stick and s.copying(a.id) is None
+        assert a.path == os.path.join(root, a.id, "clip.mp4")
+        with open(a.path, "rb") as x, open(clip, "rb") as y:
+            assert x.read() == y.read(), "the copy isn't the file"
+        assert os.path.isdir(os.path.join(b.path, "empty"))
+        with open(os.path.join(b.path, "day 1", "a.jpg"), "rb") as fh:
+            assert fh.read() == b"aa"
+        assert os.path.exists(clip) and os.path.exists(locked), "it took them off the stick"
+        assert sorted(os.listdir(root)) == sorted([a.id, b.id]), os.listdir(root)
+        # Dropped again it's the same one; saved over since, it's another.
+        assert s.add_paths([clip]).already == 1 and len(s.items) == 2
+        at("usb", "clip.mp4", data=b"new cut")
+        assert len(s.add_paths([clip]).items) == 1
+        until(lambda: len(s.ends) == 3, "the new version wasn't copied")
+        assert fresh().items == s.items, "a copy off a stick didn't survive a restart"
+
+        # Too much: it stays on the stick, says so, and leaves no half behind.
+        shelfcopy.MOST = 5
+        at("usb", "Big", "one", data=b"1234")
+        at("usb", "Big", "two", data=b"1234")
+        big = s.add_paths([at("usb", "Big")]).items[0]
+        until(lambda: len(s.ends) == 4, "never gave up on a folder too big")
+        assert s.ends[-1] == "too big" and big.stick == shelf.STAYS and not big.copy
+        assert big.path == at("usb", "Big") and not any("part" in n for n in os.listdir(root))
+        shelfcopy.MOST = keep[4]
+
+        # The stick pulled out half way: missing, and copied when it's back.
+        gate, there = threading.Event(), threading.Event()
+
+        def slow(src, dest, moved, stopped):
+            with open(dest, "wb") as fh:
+                fh.write(b"half")
+            there.set()
+            gate.wait(5)
+            if stopped():
+                raise shelfcopy.Stopped
+            keep[5](src, dest + ".x", moved, stopped)
+
+        shelfcopy._copy_file = slow
+        song = at("usb", "song.mp3", data=b"la la la")
+        one = s.add_paths([song]).items[0]
+        assert there.wait(5)
+        os.rename(song, song + ".away")
+        gate.set()
+        until(lambda: s.is_missing(one.id), "a stick pulled out went unnoticed")
+        assert not one.copy and not os.path.exists(os.path.join(root, one.id + ".part"))
+        shelfcopy._copy_file = keep[5]
+        os.rename(song + ".away", song)
+        s.check()
+        until(lambda: one.copy, "it wasn't copied once the stick was back")
+        assert not s.is_missing(one.id)
+
+        # Taken off the Shelf half way, and the board closed half way.
+        shelfcopy._copy_file = slow
+        for stop in ("remove", "close"):
+            gate.clear()
+            there.clear()
+            two = s.add_paths([at("usb", stop + ".bin", data=b"zz")]).items[0]
+            assert there.wait(5)
+            threading.Timer(0.05, gate.set).start()
+            s.remove(two.id) if stop == "remove" else s.shutdown()
+            until(lambda: not any("part" in n for n in os.listdir(root)), "half a copy was left")
+        shelfcopy._copy_file = keep[5]
+        os.makedirs(os.path.join(root, "0123456789ab.part", "x"))      # the power went
+        s = fresh()
+        until(lambda: s.items[0].copy, "a copy cut short wasn't taken up again")
+        assert not any("part" in n for n in os.listdir(root)), "old halves weren't cleared"
+
+        # Out: moved by Windows' own folder, it leaves; copied, it stays.
+        desk = at("desk")
+        os.makedirs(desk)
+        note, report = at("docs", "note.txt", data=b"n"), at("docs", "report.txt", data=b"r")
+        s.clear()
+        thrown.clear()
+        s.add_paths([note, report])
+        n, r = s.items
+        assert drop_on(desk, [r.path], keys=8) == oledrop.COPY       # with Ctrl
+        s.sent_out(r.id)
+        assert drop_on(desk, [n.path]) == oledrop.NONE, "Windows now says when it has moved a file"
+        s.sent_out(n.id)
+        until(lambda: len(s.items) == 1, "a file moved out stayed on the Shelf")
+        assert s.items == [r] and not s.is_missing(r.id) and os.path.exists(report)
+        with open(os.path.join(desk, "note.txt"), "rb") as fh:
+            assert fh.read() == b"n"
+        # One of the Shelf's own copies: the file goes, and so does its folder.
+        pic = s.add_virtual([("pic.jpg", b"jpeg")]).items[0]
+        drop_on(desk, [pic.path])
+        s.sent_out(pic.id)
+        until(lambda: len(s.items) == 1, "a copy moved out stayed on the Shelf")
+        assert not os.path.exists(os.path.join(root, pic.id)), "left an empty folder"
+        assert os.path.exists(os.path.join(desk, "pic.jpg")) and thrown == []
+        # Long after, a file that goes was not moved by that drag.
+        s._leaving = {r.id: time.monotonic() - 1}
+        os.remove(report)
+        s.check()
+        until(lambda: s.is_missing(r.id), "a file deleted much later should be Missing")
+    finally:
+        for s in shelves:
+            s.shutdown()
+        (store._mirror_dir, store.report, dragwatch.in_temp, dragwatch.drive_kind,
+         shelfcopy.MOST, shelfcopy._copy_file) = keep
+        for k, v in keep_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        try:
+            os.chmod(os.path.join(box, "usb", "Trip", "b.txt"), 0o666)
+        except OSError:
+            pass
+        shutil.rmtree(box, ignore_errors=True)
+    print("  shelf travel: off a stick whole or not at all, taken up again when it's back; "
+          "moved out by Windows' own folder it leaves the Shelf, copied out it stays")
+
+
 def _check_thumbs() -> None:
     """The Shelf's pictures come the right way up in their own colours, a file
     with no picture gives its icon, and a missing one is asked for once."""
@@ -4481,7 +4700,7 @@ def _check_island() -> None:
     never mapped. What has to hold: it takes the mouse only while a drag is
     being caught or the pointer is inside the open Shelf, it never answers a
     drag with Move, it opens only for a pointer that rests on it, and a file
-    dragged out is offered as a copy. Every state is drawn to
+    dragged out is offered the way Explorer offers it. Every state is drawn to
     _selftest/_shelf_states.png.
     """
     import shutil
@@ -4690,7 +4909,7 @@ def _check_island() -> None:
         rest(280, 400, 0.5)
         assert not isl.opened and isl.mode == "pill"
 
-        # A file goes out as a copy, by its real path.
+        # A file goes out by its real path, to be copied or moved.
         class NoDrag:
             made = []
 
@@ -4719,7 +4938,8 @@ def _check_island() -> None:
         finally:
             mod.QDrag = real_drag
         out = NoDrag.made[0]
-        assert out.actions == Qt.CopyAction, "a file dragged out was offered as more than a copy"
+        assert out.actions == Qt.CopyAction | Qt.MoveAction | Qt.LinkAction
+        assert first.id in kept._leaving, "nobody is looking whether it was moved"
         assert [os.path.normcase(os.path.normpath(u.toLocalFile())) for u in out.md.urls()] \
             == [os.path.normcase(first.path)] and not out.pm.isNull()
         assert not isl.dragging and kept.items[0].id == first.id, "it left the Shelf"
@@ -4737,6 +4957,32 @@ def _check_island() -> None:
         kept._missing[first.id] = True
         shot()
         kept._missing.clear()
+
+        # Off a USB stick: how far it has got, and when the stick can go.
+        first.stick = shelf_mod.COPYING
+        kept._far[first.id] = 0.4
+        mod.QDrag = NoDrag
+        try:
+            isl.open_shelf()
+            isl._drag_out(first.id)
+        finally:
+            mod.QDrag = real_drag
+        assert NoDrag.made[-1].actions == Qt.CopyAction, "half a copy could be moved"
+        isl.open_shelf()
+        shot()
+        isl.close_shelf()
+        shot()
+        kept._far.clear()
+        first.stick = ""
+        isl._copy_settled(first.id, "copied")
+        assert isl.mode == "landed" and isl.drop_sub == "Copied · the drive can go"
+        shot()
+        first.stick = shelf_mod.STAYS
+        isl._copy_settled(first.id, "too big")
+        assert "leave the drive in" in isl.drop_sub
+        first.stick = ""
+        isl._landing_over()
+        isl.open_shelf()
 
         # More than fit: the row scrolls, no further than its end.
         kept.add_paths(files[5:])
@@ -4795,7 +5041,7 @@ def _check_island() -> None:
         shutil.rmtree(box, ignore_errors=True)
     print("  shelf island: catches files and browser pictures through the real drop target, "
           "never answers Move, lets every other drag and click through; opens for a pointer "
-          "that rests on it, hands files out as copies, hides for full-screen apps; "
+          "that rests on it, hands files out as Explorer does, hides for full-screen apps; "
           "states in _selftest/_shelf_states.png")
 
 
