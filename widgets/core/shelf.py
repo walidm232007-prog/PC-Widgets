@@ -6,9 +6,15 @@ for both. No windows here - the island draws this, the board owns it. SHELF.md
 is the design.
 
 The Shelf remembers where a file is; it doesn't copy it. Only something that
-would otherwise vanish is copied: a picture a browser hands over as bytes, and
-a file a program wrote to a temp folder just for the drag. Those copies live in
-a folder of the Shelf's own, one folder per item so each keeps its own name.
+would otherwise vanish is copied: a picture a browser hands over as bytes, a
+file a program wrote to a temp folder just for the drag, and anything on a drive
+that can be pulled out (shelfcopy.py). Those copies live in a folder of the
+Shelf's own, one folder per item so each keeps its own name.
+
+A file dragged out may be moved by whatever it was dropped on. What that program
+says it did is no guide: Explorer, having moved a file, answers "nothing". So the
+Shelf looks for itself. If the file has gone from where it was soon after being
+dragged out, it was moved, and it leaves the Shelf; if it's there, it stays.
 
 The rule everything here bends to: **a file of the person's is never moved,
 renamed or deleted.** Taking something off the Shelf forgets it, and only the
@@ -32,9 +38,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import dragwatch, store
+from . import dragwatch, shelfcopy, store
 
 #: The largest file copied during a drop. The drop waits for the copy, and so
 #: does the program the file came from.
@@ -44,6 +50,14 @@ COPY_LIMIT = 64 * 1024 * 1024
 #: the folders above it the whole path stays under the 260 the shell's delete
 #: can handle.
 NAME_LIMIT = 100
+
+#: How long after being dragged out a file that goes is taken to have been
+#: moved: a big one takes minutes to reach another drive. And when to look.
+OUT_S = 600.0
+OUT_LOOKS = (0.0, 0.3, 1.0, 3.0, 10.0, 30.0, 120.0, 300.0)
+
+#: Item.stick, for something on a drive that can be pulled out.
+COPYING, STAYS = "copying", "stays"
 
 PICTURES = {".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".webp", ".tif",
             ".tiff", ".heic", ".heif", ".avif", ".svg", ".ico"}
@@ -68,6 +82,8 @@ class Item:
     added: float                    # time.time() when it was dropped
     copy: bool                      # the file at ``path`` is the Shelf's own
     url: str = ""                   # the page or link a copy came from
+    stick: str = ""                 # COPYING off a drive, or STAYS on it; else ""
+    origin: str = ""                # where on that drive a copy came from
 
 
 @dataclass
@@ -77,6 +93,10 @@ class Added:
     items: List[Item] = field(default_factory=list)     # new, in the drop's order
     already: int = 0                # were on the Shelf; now the newest again
     failed: int = 0                 # gone, or couldn't be written
+
+    @property
+    def copying(self) -> bool:
+        return any(i.stick == COPYING for i in self.items)
 
 
 # --------------------------------------------------------------------------- #
@@ -199,6 +219,8 @@ class Shelf(QObject):
     """
 
     changed = Signal()              # what's on it, or what's missing, is different
+    progress = Signal()             # a copy off a drive has got further
+    settled = Signal(str, str)      # one has ended: its id, and how (shelfcopy)
     _checked = Signal(object)       # from the worker: {item id: is it gone}
 
     def __init__(self, parent: Optional[QObject] = None, *,
@@ -210,8 +232,15 @@ class Shelf(QObject):
         self._checking = False
         self._again = False
         self._closed = False
+        self._leaving: Dict[str, float] = {}    # dragged out: until when it may be moved
+        self._far: Dict[str, float] = {}        # how far a copy has got
+        self._copier = shelfcopy.Copier(self)
+        self._copier.moved.connect(self._copy_moved)
+        self._copier.finished.connect(self._copy_done)
         self._checked.connect(self._check_done)
         self._items = self._load()
+        for item in self._items:
+            self._start_copy(item)              # cut short by the PC going off
         self.check()                            # what went while we weren't running
 
     @property
@@ -228,6 +257,9 @@ class Shelf(QObject):
         out = Added()
         front: List[Item] = []
         known = {_key(i.path): i for i in self._items}
+        for i in self._items:
+            if i.origin:
+                known.setdefault(_key(i.origin), i)
         for raw in paths:
             try:
                 path = os.path.abspath(raw)
@@ -235,7 +267,11 @@ class Shelf(QObject):
                     out.failed += 1
                     continue
                 have = known.get(_key(path))
+                if have is not None and _key(have.path) != _key(path) \
+                        and not _same_file(path, have.path):
+                    have = None             # another stick, or the file has changed
                 if have is not None:
+                    self._leaving.pop(have.id, None)
                     if have not in front:
                         have.added = time.time()
                         self._missing.pop(have.id, None)
@@ -252,6 +288,8 @@ class Shelf(QObject):
             out.items.append(item)
             front.append(item)
         self._put(front)
+        for item in out.items:
+            self._start_copy(item)
         return out
 
     def add_virtual(self, files: Sequence[Tuple[str, bytes]], url: str = "") -> Added:
@@ -285,7 +323,80 @@ class Shelf(QObject):
             except OSError as exc:
                 # Better remembered, and perhaps missing later, than refused.
                 store.report(f"the Shelf couldn't copy a file out of temp: {exc!r}")
-        return Item(_new_id(), path, name, folder, size, time.time(), False)
+        item = Item(_new_id(), path, name, folder, size, time.time(), False)
+        # A whole drive isn't something to put down for a moment.
+        if _pulls_out(path) and os.path.dirname(path) != path:
+            item.stick, item.origin = COPYING, path
+        return item
+
+    # -- off a drive that can be pulled out -------------------------------- #
+    def _start_copy(self, item: Item) -> None:
+        if item.stick == COPYING and not item.copy:
+            self._far.setdefault(item.id, 0.0)
+            self._copier.start(item.id, item.path, copies_dir(), safe_name(item.name))
+
+    def copying(self, id: str) -> Optional[float]:
+        """How far a copy has got, 0 to 1; None when it isn't being copied."""
+        return self._far.get(id)
+
+    def _copy_moved(self, id: str, far: float) -> None:
+        if id in self._far:
+            self._far[id] = far
+            self.progress.emit()
+
+    def _copy_done(self, id: str, how: str, size: int) -> None:
+        self._far.pop(id, None)
+        if self._closed:
+            return
+        item = next((i for i in self._items if i.id == id), None)
+        if item is None:                        # taken off as the last byte landed
+            folder = os.path.join(copies_dir(), id)
+            if how == shelfcopy.COPIED:
+                self._throw(Item(id, os.path.join(folder, "x"), "x", False, None, 0.0, True))
+            return
+        if how == shelfcopy.COPIED:
+            item.path = os.path.join(copies_dir(), id, safe_name(item.name))
+            item.copy, item.stick = True, ""
+            if not item.folder:
+                item.size = size
+            self._missing.pop(id, None)
+        elif how == shelfcopy.GONE:
+            self.check()                        # and again if the stick comes back
+        else:
+            item.stick = STAYS
+            if how == shelfcopy.FAILED:
+                store.report("the Shelf couldn't copy something off a removable drive: "
+                             f"{self._copier.error}")
+        self._save()
+        self.changed.emit()
+        self.settled.emit(id, how)
+
+    # -- dragged out -------------------------------------------------------- #
+    def sent_out(self, id: str) -> None:
+        """It was dragged out and let go of somewhere. If that moved it, it is
+        off the Shelf as soon as it has gone from where it was."""
+        self._leaving[id] = time.monotonic() + OUT_S
+        for wait in OUT_LOOKS:
+            QTimer.singleShot(round(wait * 1000), self, self._look_out)
+
+    def _look_out(self) -> None:
+        now = time.monotonic()
+        self._leaving = {i: t for i, t in self._leaving.items() if t > now}
+        if self._leaving:
+            self.check()
+
+    def _moved_out(self, ids) -> None:
+        for item in [i for i in self._items if i.id in ids]:
+            if item.copy and _ID.fullmatch(item.id):
+                try:                            # its folder; only ever an empty one
+                    os.rmdir(os.path.join(copies_dir(), item.id))
+                except OSError:
+                    pass
+        self._items = [i for i in self._items if i.id not in ids]
+        for ident in ids:
+            self._missing.pop(ident, None)
+            self._leaving.pop(ident, None)
+        self._save()
 
     def _copy_in(self, name: str, write: Callable[[str], object], url: str = "") -> Item:
         ident, name = _new_id(), safe_name(name)
@@ -329,19 +440,25 @@ class Shelf(QObject):
         self._items = [i for i in self._items if i.id not in ids]
         for ident in ids:
             self._missing.pop(ident, None)
+            self._leaving.pop(ident, None)
+            self._far.pop(ident, None)
+            self._copier.stop(ident)
         # Off the list first: a copy left behind is clutter, but an entry for a
         # copy already thrown out would come back as Missing.
         self._save()
         for item in going:
-            folder = self._own_folder(item)
-            if folder is None:
-                continue
-            try:
-                if self._discard(folder) is False:
-                    store.report("the Shelf couldn't recycle one of its copies; it was left")
-            except Exception as exc:
-                store.report(f"the Shelf couldn't recycle one of its copies: {exc!r}")
+            self._throw(item)
         self.changed.emit()
+
+    def _throw(self, item: Item) -> None:
+        folder = self._own_folder(item)
+        if folder is None:
+            return
+        try:
+            if self._discard(folder) is False:
+                store.report("the Shelf couldn't recycle one of its copies; it was left")
+        except Exception as exc:
+            store.report(f"the Shelf couldn't recycle one of its copies: {exc!r}")
 
     @staticmethod
     def _own_folder(item: Item) -> Optional[str]:
@@ -398,12 +515,19 @@ class Shelf(QObject):
         self._checking = False
         if self._closed:
             return
+        now = time.monotonic()
+        out = {i for i, gone in found.items() if gone and self._leaving.get(i, 0.0) > now
+               and i not in self._far}
+        if out:
+            self._moved_out(out)
         ids = {i.id for i in self._items}
-        moved = False
+        moved = bool(out)
         for ident, gone in found.items():
             if ident in ids and gone != self._missing.get(ident, False):
                 self._missing[ident] = gone
                 moved = True
+                if not gone:                    # the stick is back
+                    self._start_copy(next(i for i in self._items if i.id == ident))
         if self._again:
             self.check()
         if moved:
@@ -412,6 +536,7 @@ class Shelf(QObject):
     def shutdown(self) -> None:
         """The list is already on disk; a look still under way is ignored."""
         self._closed = True
+        self._copier.shutdown()
 
     # -- on disk ----------------------------------------------------------- #
     @staticmethod
@@ -482,6 +607,20 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _pulls_out(path: str) -> bool:
+    return dragwatch.drive_kind(path) in ("removable", "optical")
+
+
+def _same_file(a: str, b: str) -> bool:
+    """Is one the copy made of the other? A copy keeps the size and the date.
+    Never true of folders: finding out would mean looking through them."""
+    try:
+        x, y = os.stat(a), os.stat(b)
+    except OSError:
+        return False
+    return os.path.isfile(a) and x.st_size == y.st_size and abs(x.st_mtime - y.st_mtime) < 2.1
+
+
 def _mark_from_web(path: str, url: str) -> None:
     """Note that a file came from the internet, as a browser's own download is
     noted, so Windows still warns before running one that is a program."""
@@ -524,5 +663,9 @@ def _item(row) -> Optional[Item]:
     # network drive as the board starts. _own_folder follows them.
     own = _key(os.path.dirname(os.path.abspath(path))) == \
         _key(os.path.abspath(os.path.join(copies_dir(), ident)))
-    return Item(ident, path, name, row.get("folder") is True, size, added,
-                row.get("copy") is True and own, url if isinstance(url, str) else "")
+    copy = row.get("copy") is True and own
+    stick, origin = row.get("stick"), row.get("origin")
+    return Item(ident, path, name, row.get("folder") is True, size, added, copy,
+                url if isinstance(url, str) else "",
+                stick if stick in (COPYING, STAYS) and not copy else "",
+                origin if isinstance(origin, str) else "")

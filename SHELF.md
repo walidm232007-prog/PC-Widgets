@@ -24,18 +24,20 @@ mouse; what was on the Shelf is kept for when it comes back.
 - **It copies only what would otherwise vanish.** A picture dragged from a web
   page isn't a file anywhere: the browser hands over its bytes. Those are
   written into the Shelf folder during the drop. So is a file that a program
-  put in a temp folder for the drag, which it will delete later. (From M3, a
-  file on a USB stick or another removable drive is copied too, so the stick
-  can be pulled out.)
+  put in a temp folder for the drag, which it will delete later. And so is a
+  file or folder on a USB stick, a memory card or a disc, so the stick can be
+  pulled out ("Off a USB stick", below).
 - **A file that is moved or deleted by something else becomes a Missing
   tile.** That is the price of remembering rather than copying. The tile says
   so and its X clears it.
-- **A file dragged out and moved leaves the Shelf; one copied out stays** (M3).
+- **A file dragged out and moved leaves the Shelf; one copied out stays.**
 - **One island for everything.** When Drop arrives, it takes the pill while a
   file comes in and the Shelf waits beside it as a circle with its count; a
   drag offers Keep on the left and Send on the right. Not built yet.
 
-The Shelf never moves, renames or deletes a file of yours. Its own copies live
+The Shelf never moves, renames or deletes a file of yours by itself. What you
+drag out is moved or copied by whatever you drop it on, as it would be from
+Explorer. Its own copies live
 in the Shelf folder, and taking one off the Shelf sends it to the Recycle Bin,
 so a Clear clicked by mistake can still be undone from there.
 
@@ -146,6 +148,39 @@ with no size given. Dragged from Google Images' results, it is the small
 preview ("images.jpg") wrapped in a link to the result. The full picture comes
 from the big preview that opens when a result is clicked.
 
+## Off a USB stick
+
+The copying is done on a thread (`widgets/core/shelfcopy.py`), one thing after
+another, since a stick is slow and a video is big. The item is on the Shelf at
+once, at its place on the stick, with a yellow ring filling over its picture. The
+island says "Copying · leave the drive in", then "Copied · the drive can go".
+
+- *Whole or not at all.* A copy is made in `<id>.part` and renamed to `<id>` once
+  every byte is there. Half a copy is never offered, and one left by a power cut
+  is cleared away before the next copy.
+- *Pulled out half way,* it is a Missing tile. Put the stick back and the copying
+  starts again, also after a restart.
+- *Too big* - over 4 GB, or enough to leave the PC less than 2 GB free - stays on
+  the stick, and the island says so. A whole drive dropped on it is only
+  remembered.
+- While it is being copied it can be dragged out, but only as a copy.
+- "Removable" is Windows' word for it. Most USB hard drives and SSDs call
+  themselves fixed, and are treated as the PC's own disks: remembered in place.
+
+## Out of the Shelf
+
+A file is offered as Explorer offers one: Copy, Move and Link. The place it's
+dropped on picks. A folder on the same drive moves it, one on another drive
+copies it, and Ctrl and Shift choose, as ever. A web page or a chat takes a copy.
+
+What the drop says it did is no guide. Explorer moves the file itself and then
+answers "nothing", the same as for a drag given up; tried on Windows 11
+(2026-12-25), and checked by the self-test. So the Shelf looks at the disk, at
+once and a few more times over ten minutes, because a big file takes a while to
+reach another drive. If the file has gone from where it was, it was moved, and it
+leaves the Shelf. If it is still there, it stays. The Shelf itself deletes nothing
+either way.
+
 ## Where things are kept
 
 - The list: `shelf.json` beside `board.json` in `%APPDATA%\PCWidgets`, with a
@@ -160,9 +195,8 @@ from the big preview that opens when a result is clicked.
   `tools/shelf_drag_test.py`, tried on a real desk.
 - **M2 (done):** this island in the board. Every state above, the list kept across
   restarts, its own drop target, browser pictures and temp files copied, the
-  switch in Settings and the tray. Dragging a file out copies it, and the Shelf
-  keeps it.
-- **M3:** files out the way Explorer does it: dragged within a drive they move,
+  switch in Settings and the tray.
+- **M3 (done):** files out the way Explorer does it: dragged within a drive they move,
   and leave the Shelf; across drives they copy, and stay. Files on removable
   drives are copied in. Copies leave the Shelf folder when moved out.
 - **M4:** Explorer's Send to menu gets "Shelf". That needs the second launch to

@@ -33,7 +33,8 @@ from PySide6.QtGui import (QColor, QCursor, QDrag, QFont, QFontMetricsF, QGuiApp
                            QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import QWidget
 
-from ..core import dock_shell, dragwatch, frameclock, oledrop, shelf as shelf_mod, typography, winapi
+from ..core import (dock_shell, dragwatch, frameclock, oledrop, shelf as shelf_mod, shelfcopy,
+                    typography, winapi)
 from ..core.thumbs import Thumbs
 from . import theme
 
@@ -147,6 +148,8 @@ class Island(QWidget):
         self.shelf = shelf if shelf is not None else shelf_mod.Shelf(self)
         self.thumbs = thumbs if thumbs is not None else Thumbs(self)
         self.shelf.changed.connect(self._shelf_changed)
+        self.shelf.progress.connect(self.update)
+        self.shelf.settled.connect(self._copy_settled)
         self.thumbs.ready.connect(lambda _path: self.update())
 
         # What is happening. ``mode`` is what is drawn, worked out from these.
@@ -162,6 +165,7 @@ class Island(QWidget):
         self.offer_paths: List[str] = []
         self.drop_title = self.drop_sub = ""
         self.drop_paths: List[str] = []
+        self._ended: List[str] = []     # copied off a drive, and not yet said
         self.quiet_until = 0.0
         self.landed_until = 0.0
         self.arrived = -1e9             # when the count began to bounce in
@@ -481,6 +485,8 @@ class Island(QWidget):
         self.drop_paths = [i.path for i in shown[:3]]
         if not fresh:
             self.drop_sub = "Already on the Shelf"
+        elif added.copying:
+            self.drop_sub = "Copying · leave the drive in"
         elif n == fresh:
             self.drop_sub = "On the Shelf"
         else:
@@ -489,6 +495,30 @@ class Island(QWidget):
         self.scroll = 0.0
         self.quiet_until = now + QUIET
         self.arrived = now
+        self._settle.start(round(LANDED * 1000))
+        self.sync()
+
+    def _copy_settled(self, id: str, how: str) -> None:
+        """A copy off a USB stick ended. Once the last has, say so, so it's
+        plain that the stick isn't needed any more - or that it still is."""
+        if how != shelfcopy.GONE:
+            self._ended.append(id)
+        items = self.shelf.items
+        if any(self.shelf.copying(i.id) is not None for i in items):
+            return
+        ended = [i for i in items if i.id in self._ended]
+        left = [i for i in ended if i.stick]
+        self._ended = []
+        # Never on top of something else going on; the open Shelf says it anyway.
+        if not ended or self.opened or self.arming or self.dragging or self.away:
+            self.update()
+            return
+        shown = left or ended
+        self.drop_title = shelf_mod.describe([i.name for i in shown])
+        self.drop_sub = "Not copied · leave the drive in" if left else "Copied · the drive can go"
+        self.drop_paths = [i.path for i in shown[:3]]
+        if not self.landed:
+            self.landed, self.arrived = True, self.now()
         self._settle.start(round(LANDED * 1000))
         self.sync()
 
@@ -621,8 +651,9 @@ class Island(QWidget):
         return md
 
     def _drag_out(self, item_id: str) -> None:
-        """Hand a file to wherever it is dropped. It is offered as a copy and
-        nothing else, so nothing out there can take the original away."""
+        """Hand a file to wherever it is dropped, as Explorer would: the place it
+        is dropped on moves it within a drive and copies it to another, and Ctrl
+        and Shift choose. One still being copied off a stick can only be copied."""
         item = next((i for i in self.shelf.items if i.id == item_id), None)
         if item is None or self.shelf.is_missing(item.id):
             return
@@ -642,10 +673,16 @@ class Island(QWidget):
         self._set_hover("")
         # Out of its way: what the file is going to may be right underneath.
         self._pass_clicks(True)
+        halfway = self.shelf.copying(item.id) is not None
         try:
-            drag.exec(Qt.CopyAction)
+            drag.exec(Qt.CopyAction if halfway
+                      else Qt.CopyAction | Qt.MoveAction | Qt.LinkAction)
         finally:
             self.dragging = False
+            # Whatever exec returns: for a file Explorer moved it is "nothing",
+            # the same as for a drag given up.
+            if not halfway:
+                self.shelf.sent_out(item.id)
             # Wherever it went, the pointer is most likely gone from here.
             if not self._on_screen(self.body()).contains(QCursor.pos()):
                 self.close_shelf()
@@ -788,6 +825,9 @@ class Island(QWidget):
         thumb = QRectF(10, (h - 22) / 2, 22, 22)
         if items:
             self._paint_thumb(p, thumb, items[0].path, 6, self.shelf.is_missing(items[0].id))
+            busy = [f for f in (self.shelf.copying(i.id) for i in items) if f is not None]
+            if busy:
+                self._paint_far(p, thumb, 6, sum(busy) / len(busy))
         left = thumb.right() + 8
         self._line(p, QRectF(left, 0, w - 10 - left, h), str(len(items) or 1),
                    _px_font(13, QFont.DemiBold), ACCENT)
@@ -804,6 +844,11 @@ class Island(QWidget):
         sub = f"{n} item{'' if n == 1 else 's'} · "
         if missing:
             sub += ("one has" if missing == 1 else f"{missing} have") + " gone missing"
+        elif any(self.shelf.copying(i.id) is not None for i in items):
+            sub += "copying, leave the drive in"
+        elif any(i.stick for i in items):
+            on = sum(1 for i in items if i.stick)
+            sub += ("one is" if on == 1 else f"{on} are") + " still on the drive"
         else:
             sub += f"drag {'it' if n == 1 else 'one'} out to use it"
         room = clear.left() - 10 - 45
@@ -826,6 +871,9 @@ class Island(QWidget):
             gone = self.shelf.is_missing(item.id)
             pic = QRectF(t.left() + 4, t.top(), TILE_PX, TILE_PX)
             self._paint_thumb(p, pic, item.path, TILE_R, gone)
+            far = self.shelf.copying(item.id)
+            if far is not None and not gone:
+                self._paint_far(p, pic, TILE_R, far)
             self._line(p, QRectF(t.left() - 4, t.top() + 70, TILE_W + 8, 13),
                        "Missing" if gone else item.name, _px_font(11),
                        QColor("#FF6961") if gone else QColor(255, 255, 255, 217))
@@ -948,6 +996,26 @@ class Island(QWidget):
             icon = QRectF(0, 0, 46 * k, 46 * k)
             icon.moveCenter(r.center())
             p.drawImage(icon, img)
+
+    @staticmethod
+    def _paint_far(p, r: QRectF, radius: float, far: float) -> None:
+        """How much of a file has been copied: a ring filling over its picture."""
+        k = r.width() / 64
+        p.save()
+        shape = QPainterPath()
+        shape.addRoundedRect(r, radius, radius)
+        p.fillPath(shape, QColor(0, 0, 0, 150))
+        size = 13 * k if k > 0.6 else 19 * k            # still a ring at 22 px
+        wide = 3.5 * k if k > 0.6 else 6.5 * k
+        ring = QRectF(-size, -size, 2 * size, 2 * size).translated(r.center())
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 80), wide))
+        p.drawEllipse(ring)
+        pen = QPen(ACCENT, wide)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawArc(ring, 90 * 16, -round(360 * 16 * max(0.02, min(1.0, far))))
+        p.restore()
 
     @staticmethod
     def _paint_missing(p, r: QRectF, shape: QPainterPath, k: float) -> None:
