@@ -884,7 +884,7 @@ def _check_photo_clock() -> None:
             card = make(size)
             assert card.face == "photo" and card.glass_text and not card.takes_glass_text()
             for hhmm in ("3:17", "12:58", "10:46", "9:20"):
-                whole, each, _scale, box = card._tall(hhmm)
+                whole, each, box, _down = card._tall(hhmm)
                 assert len(each) == len(hhmm) - 1
                 b = whole.boundingRect()
                 assert card.card_rect().contains(b), f"{size} {hhmm} runs off the card"
@@ -892,6 +892,35 @@ def _check_photo_clock() -> None:
                     f = f.boundingRect()
                     assert abs(f.top() - box.top()) < 0.6 and abs(f.height() - box.height()) < 0.6, (
                         f"{size}: {ch} isn't stretched to the card: {f}")
+
+        # Pulled smaller, the time hangs from the same place, never squatter than
+        # its figures; a stroke is as wide on tall figures as on short ones, and
+        # nonsense in the layout file is the usual size.
+        from widgets.core import numerals
+
+        def stroke(h, y):
+            shape = numerals.figure("0", 100.0, h)
+            return sum(shape.contains(QPointF(x / 10.0, y)) for x in range(500)) / 10.0
+
+        heights = [100.0 * numerals.NATURAL * k for k in (1.0, 1.5, 3.0)]
+        assert max(stroke(h, h / 2) for h in heights) - min(stroke(h, h / 2) for h in heights) < 0.5
+        for ch in "0123456789":
+            for h in heights:
+                b = numerals.figure(ch, 100.0, h).boundingRect()
+                assert abs(b.top()) < 0.5 and abs(b.height() - h) < 0.6 and b.left() > -0.5 and (
+                    b.right() < 100.0 * numerals.width(ch) + 0.5), f"{ch} at {h}: {b}"
+        for size in ("small", "medium"):
+            usual = make(size)._tall("10:46")[2]
+            for pulled in ([1.0, 0.0], [0.7, 0.8], [0.55, 1.0]):
+                card = make(size, stretch=pulled)
+                whole, _each, box, down = card._tall("10:46")
+                b = whole.boundingRect()
+                assert abs(box.top() - usual.top()) < 0.01 and down >= pulled[1] - 1e-6
+                assert b.width() <= usual.width() * pulled[0] + 0.5
+                assert box.height() / numerals.NATURAL >= b.width() / (
+                    4 + 4 * numerals.GAP + numerals.COLON) - 0.5, "squatter than its figures"
+        for bad in ("tall", [1], ["a", 2], [float("nan"), 1.0], None, 0.4):
+            assert make("small", stretch=bad).stretch == (1.0, 1.0), bad
 
         # A subject stands in front of the figures, solid, however much of
         # them it hides, and changes nothing beside it.
@@ -955,9 +984,41 @@ def _check_photo_clock() -> None:
             assert free.photo_crop() == middle, "the middle, picked by hand, wasn't kept"
             dlg.canvas.reset()
             assert "crop" not in free.config and head(free.photo_crop()) > 0
+
+            # The corner of the time follows the pointer. The photo holds still
+            # meanwhile, then goes back to being the card's to place.
+            from PySide6.QtCore import QEvent
+            from PySide6.QtGui import QMouseEvent
+            dlg.resize(868, 708)
+            free._shown = ("", "3:17", "PM")
+            canvas = dlg.canvas
+            canvas.resize(776, 480)
+
+            def mouse(kind, at, held=Qt.LeftButton):
+                button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+                e = QMouseEvent(kind, at, canvas.mapToGlobal(at), button, held, Qt.NoModifier)
+                {QEvent.MouseButtonPress: canvas.mousePressEvent,
+                 QEvent.MouseMove: canvas.mouseMoveEvent,
+                 QEvent.MouseButtonRelease: canvas.mouseReleaseEvent,
+                 QEvent.MouseButtonDblClick: canvas.mouseDoubleClickEvent}[kind](e)
+
+            corner, was = canvas.time_box()[0].bottomRight(), canvas.crop
+            mouse(QEvent.MouseButtonPress, corner)
+            to = corner + QPointF(-60, -20)
+            mouse(QEvent.MouseMove, to)
+            off = canvas.time_box()[0].bottomRight() - to
+            assert abs(off.x()) < 1.5 and abs(off.y()) < 1.5, f"the corner is {off} off the pointer"
+            assert canvas.crop == was and len(free.config["stretch"]) == 2
+            mouse(QEvent.MouseButtonRelease, to, Qt.NoButton)
+            canvas.settle_now()
+            assert canvas.auto and "crop" not in free.config, "stretching the time pinned the photo"
+            mouse(QEvent.MouseButtonDblClick, canvas.time_box()[0].bottomRight())
+            assert "stretch" not in free.config
+            free.stretch_to(0.7, 0.9)
         finally:
             dlg.reject()
             dlg.deleteLater()
+        assert "stretch" not in free.config, "Cancel kept the stretch"
 
         # The closer look adds what joins the subject, not what stands apart.
         class Looks:

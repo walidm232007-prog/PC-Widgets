@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -46,6 +47,10 @@ WHEEL_STEP = 1.0015          # per eighth of a degree: ~1.2x per mouse-wheel not
 HUD_H = 46                   # the floating zoom bar
 HUD_ROOM = 72                # canvas height kept clear of the card for it
 STAGE = "#161618"            # behind the photo, in either theme
+CORNER = 17.0                # the time's outline: its corners, and how far it
+OUTLINE = 9.0                # stands off the figures
+GRIP = 24.0                  # how near the outline's corner counts as on it
+SETTLE_MS = 260              # the photo moving to suit a time just stretched
 
 
 class HudBar(QWidget):
@@ -112,6 +117,14 @@ class CropCanvas(QWidget):
         # Where the card itself puts a photo nobody has moved. Moving it, or
         # zooming, takes over; a reset hands it back.
         self.auto = False
+        # The clock's Photo face: its time is stretched by the corner.
+        self._pull = None               # (pointer, width, height, their pixels, auto) at the press
+        self._over_grip = False
+        self._settling = None           # (from, to, when it began)
+        self._settler = QTimer(self)
+        self._settler.setInterval(15)
+        self._settler.timeout.connect(self._settle_step)
+        self.setMouseTracking(True)
         self._drag: Optional[QPointF] = None
         self._view: Optional[QImage] = None
         self._view_key = None
@@ -145,6 +158,26 @@ class CropCanvas(QWidget):
         top = (self.height() - HUD_ROOM - fh) / 2 + 8
         return QRectF((self.width() - fw) / 2, top, fw, fh), k
 
+    def time_box(self):
+        """(the outline round the card's time, its width and height over the room
+        there is), or None for a card whose time doesn't stretch."""
+        ask = getattr(self.card, "stretch_box", None)
+        got = ask() if ask is not None else None
+        if got is None:
+            return None
+        frame, k = self.frame()
+        card, b = self.card.card_rect(), got[0]
+        box = QRectF(frame.left() + (b.left() - card.left()) * k,
+                     frame.top() + (b.top() - card.top()) * k, b.width() * k, b.height() * k)
+        return box.adjusted(-OUTLINE, -OUTLINE, OUTLINE, OUTLINE), got[1], got[2]
+
+    def _on_grip(self, pos: QPointF) -> bool:
+        got = self.time_box()
+        if got is None:
+            return False
+        d = pos - got[0].bottomRight()
+        return math.hypot(d.x() + CORNER * 0.3, d.y() + CORNER * 0.3) <= GRIP
+
     def _card_point(self, pos: QPointF):
         frame, k = self.frame()
         return ((pos.x() - frame.left()) / k, (pos.y() - frame.top()) / k)
@@ -155,12 +188,40 @@ class CropCanvas(QWidget):
                       self.height() - self.hud.height() - 8)
 
     # -- changes --------------------------------------------------------- #
+    def _settle(self) -> None:
+        """Give the photo back to the card, which may put it elsewhere now the
+        time is another height: it glides there rather than jumping."""
+        self.card.config.pop("crop", None)
+        to = self.card.photo_crop()
+        self._settling = (self.crop, imagefit.normalise(*self.dims(), to), time.monotonic())
+        self._settler.start()
+
+    def _settle_step(self) -> None:
+        if self._settling is None:
+            self._settler.stop()
+            return
+        a, b, began = self._settling
+        t = (time.monotonic() - began) * 1000.0 / SETTLE_MS
+        if t >= 1.0:
+            self.reset()
+            return
+        t = 1.0 - (1.0 - t) ** 3
+        self.set_crop(Crop(*(u + (v - u) * t for u, v in zip(a.key(), b.key()))), keep=True)
+
+    def settle_now(self) -> None:
+        """Finish at once: the editor is closing."""
+        if self._settling is not None:
+            self.reset()
+
     def reset(self) -> None:
         """Back to where the card puts the photo by itself."""
         self.card.config.pop("crop", None)
         self.set_crop(self.card.photo_crop(), auto=True)
 
-    def set_crop(self, crop: Crop, auto: bool = False) -> None:
+    def set_crop(self, crop: Crop, auto: bool = False, keep: bool = False) -> None:
+        if not keep:                    # moved by hand, or done
+            self._settling = None
+            self._settler.stop()
         self.auto = auto
         self.crop = imagefit.normalise(*self.dims(), crop)
         self.update()
@@ -248,10 +309,44 @@ class CropCanvas(QWidget):
             p.restore()
         p.setPen(QPen(QColor(255, 255, 255, 190), 1.25))
         p.drawPath(card_path)
+        self._paint_grip(p)
         p.end()
+
+    def _paint_grip(self, p) -> None:
+        """The outline round the time, and the corner that stretches it."""
+        got = self.time_box()
+        if got is None or self._moving:
+            return
+        box, held = got[0], self._pull is not None
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 60), 3.0))
+        p.drawPath(rounded(box, CORNER))
+        p.setPen(QPen(QColor(255, 255, 255, 200 if held else 130), 1.5))
+        p.drawPath(rounded(box, CORNER))
+        arc = QRectF(box.right() - 2 * CORNER, box.bottom() - 2 * CORNER, 2 * CORNER, 2 * CORNER)
+        line = QPainterPath()
+        line.arcMoveTo(arc, 0.0)
+        line.arcTo(arc, 0.0, -90.0)
+        wide = 7.0 if held or self._over_grip else 5.5
+        p.setPen(QPen(QColor(0, 0, 0, 90), wide + 2.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawPath(line)
+        p.setPen(QPen(QColor("#ffffff"), wide, Qt.SolidLine, Qt.RoundCap))
+        p.drawPath(line)
 
     # -- input ----------------------------------------------------------- #
     def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.LeftButton and self._on_grip(ev.position()):
+            if self._settling is not None:
+                self.reset()
+            # A photo the card places stays still while the time is stretched
+            # over it, and is placed again after.
+            box, across, down = self.time_box()
+            # The time is centred, so its width grows on both sides at once.
+            room = ((box.width() - 2 * OUTLINE) / across / 2.0, (box.height() - 2 * OUTLINE) / down)
+            self._pull = (ev.position(), across, down, room, self.auto)
+            self.set_crop(self.crop)
+            ev.accept()
+            return
         if ev.button() == Qt.LeftButton:
             self._drag = ev.position()
             self.setCursor(Qt.ClosedHandCursor)
@@ -259,7 +354,18 @@ class CropCanvas(QWidget):
             ev.accept()
 
     def mouseMoveEvent(self, ev) -> None:
+        if self._pull is not None:
+            began, across, down, room, _auto = self._pull
+            d = ev.position() - began
+            self.card.stretch_to(across + d.x() / room[0], down + d.y() / room[1])
+            self.update()
+            return
         if self._drag is None:
+            over = self._on_grip(ev.position())
+            if over != self._over_grip:
+                self._over_grip = over
+                self.setCursor(Qt.SizeFDiagCursor if over else Qt.OpenHandCursor)
+                self.update()
             return
         _frame, k = self.frame()
         d = ev.position() - self._drag
@@ -267,10 +373,22 @@ class CropCanvas(QWidget):
         self.nudge(d.x() / k, d.y() / k)
 
     def mouseReleaseEvent(self, _ev) -> None:
+        if self._pull is not None:
+            auto, self._pull = self._pull[4], None
+            if auto:
+                self._settle()
+            self.update()
+            return
         self._drag = None
         self.setCursor(Qt.OpenHandCursor)
 
-    def mouseDoubleClickEvent(self, _ev) -> None:
+    def mouseDoubleClickEvent(self, ev) -> None:
+        if self._on_grip(ev.position()):        # back to filling the card
+            self.card.stretch_to(1.0, 1.0)
+            if self.auto or self._settling is not None:
+                self._settle()
+            self.update()
+            return
         self._moved()
         self.reset()
 
@@ -306,7 +424,7 @@ class CropDialog(Chrome, QDialog):
         super().__init__(parent)
         self.card = card
         self.path = path
-        self._saved = {k: card.config.get(k) for k in ("image", "crop")}
+        self._saved = {k: card.config.get(k) for k in ("image", "crop", "stretch")}
         self._gone = False
         card.destroyed.connect(self._card_gone)
 
@@ -340,7 +458,8 @@ class CropDialog(Chrome, QDialog):
         lay.setSpacing(0)
         head = QVBoxLayout()
         head.setSpacing(2)
-        title = QLabel("Position your photo")
+        title = QLabel("Photo and time" if getattr(card, "places_photo", False)
+                       else "Position your photo")
         title.setFont(theme.font(15, QFont.Bold))
         sub = QLabel(f"{card.title} · {card.size_class.capitalize()}")
         sub.setFont(theme.font(9.75))
@@ -351,7 +470,8 @@ class CropDialog(Chrome, QDialog):
         lay.addSpacing(16)
         lay.addWidget(self.canvas, 1)
         lay.addSpacing(10)
-        hint = QLabel("Drag to move  ·  Scroll to zoom  ·  Double-click to reset")
+        hint = QLabel(("Drag the corner to stretch the time  ·  " if self.canvas.time_box() else "")
+                      + "Drag to move  ·  Scroll to zoom  ·  Double-click to reset")
         hint.setFont(theme.font(9))
         hint.setProperty("tone", "faint")
         hint.setAlignment(Qt.AlignCenter)
@@ -465,10 +585,12 @@ class CropDialog(Chrome, QDialog):
 
     def accept(self) -> None:
         if not self._gone:
+            self.canvas.settle_now()
             self.card.set_image(self.path, self._crop_to_save())
         super().accept()
 
     def reject(self) -> None:
+        self.canvas._settling = None
         if not self._gone:
             for key, value in self._saved.items():
                 if value is None:
