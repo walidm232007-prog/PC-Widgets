@@ -861,18 +861,20 @@ def _check_glass_text() -> None:
 
 
 def _check_photo_clock() -> None:
-    """The clock's Photo face: the subject stands in front of the time until
-    it hides too much, the time then shows through it, and without a photo, a
-    subject or Windows' network runner there is still a clock to read."""
+    """The clock's Photo face: the subject always stands in front of the time,
+    a photo nobody has placed is put where the time shows round it, one placed
+    by hand stays put, and without a photo, a subject or Windows' network runner
+    there is still a clock to read."""
     import tempfile
     import time as _t
 
     from PySide6.QtCore import QPointF, QRectF, Qt
     from PySide6.QtGui import QColor, QImage, QPainter
     from PySide6.QtWidgets import QApplication
-    from widgets.core import cutout, letters
+    from widgets.core import cutout, imagefit, letters
     from widgets.core.board import REGISTRY
     from widgets.core.palette import build
+    from widgets.ui import cropper
 
     if not letters.available():
         print("  photo clock: no numpy (skipped)")
@@ -897,7 +899,9 @@ def _check_photo_clock() -> None:
         return img
 
     def make(size, subject=None, hhmm="3:17", **config):
-        card = Clock(pal, size, dict({"faces": {size: "photo"}, "image": path}, **config))
+        card = Clock(pal, size, dict(
+            {"faces": {size: "photo"}, "image": path, "crop": {"x": 0.5, "y": 0.5, "zoom": 1.0}},
+            **config))
         found._kept[(path, os.path.getmtime(path))] = subject
         card._shown = ("", hhmm, "PM")
         return card
@@ -926,11 +930,10 @@ def _check_photo_clock() -> None:
                     assert abs(f.top() - box.top()) < 0.6 and abs(f.height() - box.height()) < 0.6, (
                         f"{size}: {ch} isn't stretched to the card: {f}")
 
-        # A subject over the foot of the figures stands in front of them; one
-        # over nearly all of them lets the time through.
+        # A subject stands in front of the figures, solid, however much of
+        # them it hides, and changes nothing beside it.
         plain = shot(make("medium"))
         low = make("medium", outline((0, 270, 696, 66)))
-        assert not low.time_in_front("3:17")
         a = shot(low)
         whole = low._tall("3:17")[0]
         ys, xs = np.mgrid[24:low.height() - 24, 24:low.width() - 24]
@@ -945,21 +948,76 @@ def _check_photo_clock() -> None:
         assert (a[24:-24, 24:-24][head][:, :3] == plain[24:-24, 24:-24][head][:, :3]).all(), (
             "the time changed where there is no subject")
         most = make("medium", outline((0, 20, 696, 300)))
-        assert most.time_in_front("3:17") and most.time_in_front("10:09")
         b = shot(most)
-        lit = np.median(b[24:-24, 24:-24][foot][:, 2]) - bare[2]
-        full = np.median(plain[24:-24, 24:-24][foot][:, 2]) - bare[2]
-        assert 0.35 * full < lit < 0.8 * full, f"in front, the time is {lit} of {full}"
+        covered = inside & (ys > 44) & (ys < 150)
+        assert abs(b[24:-24, 24:-24][covered][:, :3] - bare).max() <= 6, (
+            "a subject over most of the time let it through")
 
-        # What counts is whether a figure can be told: with its middle hidden
-        # a 3 could be a 0, 8 or 9, and a 7 is still a 7 with its foot hidden.
-        middle = make("medium", outline((0, 95, 696, 150)))
-        assert middle.time_in_front("3:33")
-        # Its top and foot showing, a 3 passes for a 0 at a glance.
-        car = make("medium", outline((0, 140, 696, 110)))
-        assert car.time_in_front("3:17") and not car.time_in_front("7:17")
-        foot_only = make("medium", outline((0, 230, 696, 106)))
-        assert not foot_only.time_in_front("7:17")
+        # A tall photo with someone standing in its middle: left alone, the
+        # card moves it so their head is on it and more of the time shows; put
+        # somewhere by hand, it stays there, in the middle too.
+        tall = os.path.join(folder.name, "tall.png")
+        big = QImage(400, 800, QImage.Format_RGB32)
+        big.fill(QColor("#305070"))
+        big.save(tall)
+        someone = QImage(400, 800, QImage.Format_Alpha8)
+        someone.fill(0)
+        q = QPainter(someone)
+        q.fillRect(140, 260, 120, 540, Qt.black)
+        q.end()
+        found._kept[(tall, os.path.getmtime(tall))] = someone
+        free = Clock(pal, "medium", {"faces": {"medium": "photo"}, "image": tall})
+        middle = imagefit.Crop()
+
+        def head(crop):
+            card = free.card_rect()
+            _x, top, _w, h = imagefit.place(400, 800, card.width(), card.height(), crop)
+            return (top + h * 260 / 800) / card.height()
+
+        assert head(middle) < 0 < head(free.photo_crop()) < 0.6, head(free.photo_crop())
+        free.config["crop"] = {"x": 0.5, "y": 0.5, "zoom": 1.0}
+        assert free.photo_crop() == middle
+        free.config.pop("crop")
+        assert Clock(pal, "medium", {"image": tall}).photo_crop() == middle, "another face moved it"
+
+        # The editor opens where the card has it, and saves a place only once
+        # it's been moved; a reset gives it back to the card.
+        dlg = cropper.CropDialog(free, tall, big)
+        try:
+            assert abs(head(dlg.canvas.crop) - head(free.photo_crop())) < 0.01
+            assert "crop" not in free.config
+            dlg.canvas.nudge(0, -30)
+            assert isinstance(free.config.get("crop"), dict)
+            dlg.canvas.set_crop(middle)
+            assert free.photo_crop() == middle, "the middle, picked by hand, wasn't kept"
+            dlg.canvas.reset()
+            assert "crop" not in free.config and head(free.photo_crop()) > 0
+        finally:
+            dlg.reject()
+            dlg.deleteLater()
+
+        # The closer look adds what joins the subject, not what stands apart.
+        class Looks:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, x):
+                self.calls += 1
+                y = np.zeros((cutout.SIDE, cutout.SIDE), np.float32)
+                if self.calls == 1:
+                    y[160:300, 60:260] = 1
+                else:                               # rows 90-237, the left or right part
+                    y[152:] = 1                     # the subject again...
+                    y[60:152, 140:180] = 1          # ...a part standing up from it...
+                    y[10:40, 20:60] = 1             # ...and a scrap by itself
+                return y
+
+        net = Looks()
+        first = cutout._look(net, big)
+        more = cutout._look_again(net, big, first)
+        assert net.calls == 3
+        assert (more[130:155] > 0.5).any(), "a part that joins the subject was left out"
+        assert not (more[:112] > 0.5).any(), "a scrap apart from the subject was taken in"
 
         # A bright photo is shaded for white figures, a dark one hardly.
         shades = []
@@ -1022,8 +1080,8 @@ def _check_photo_clock() -> None:
                 said = f"Windows cut a ball out {match:.0%} right in {took:.2f} s"
     finally:
         folder.cleanup()
-    print(f"  photo clock: figures fill both sizes, the subject stands in front until they "
-          f"can't be told and then lets them through; {said}")
+    print(f"  photo clock: figures fill both sizes, the subject always stands in front, "
+          f"a photo not placed by hand is put where the time shows; {said}")
 
 
 @contextlib.contextmanager

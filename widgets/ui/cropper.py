@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from ..core import imagefit, startup, winapi
+from ..core import cutout, imagefit, startup, winapi
 from ..core.card import RADIUS, squircle
 from ..core.imagefit import Crop
 from . import theme
@@ -109,6 +109,9 @@ class CropCanvas(QWidget):
         self.card = card
         self.image = image
         self.crop = crop
+        # Where the card itself puts a photo nobody has moved. Moving it, or
+        # zooming, takes over; a reset hands it back.
+        self.auto = False
         self._drag: Optional[QPointF] = None
         self._view: Optional[QImage] = None
         self._view_key = None
@@ -152,7 +155,13 @@ class CropCanvas(QWidget):
                       self.height() - self.hud.height() - 8)
 
     # -- changes --------------------------------------------------------- #
-    def set_crop(self, crop: Crop) -> None:
+    def reset(self) -> None:
+        """Back to where the card puts the photo by itself."""
+        self.card.config.pop("crop", None)
+        self.set_crop(self.card.photo_crop(), auto=True)
+
+    def set_crop(self, crop: Crop, auto: bool = False) -> None:
+        self.auto = auto
         self.crop = imagefit.normalise(*self.dims(), crop)
         self.update()
         self.changed.emit()
@@ -160,7 +169,7 @@ class CropCanvas(QWidget):
     def set_image(self, image: QImage) -> None:
         self.image = image
         self._view = self._view_key = None
-        self.set_crop(Crop())
+        self.set_crop(Crop(), auto=True)
 
     def zoom_to(self, zoom: float, about=None) -> None:
         self.set_crop(imagefit.zoomed(*self.dims(), self.crop, zoom, about))
@@ -263,7 +272,7 @@ class CropCanvas(QWidget):
 
     def mouseDoubleClickEvent(self, _ev) -> None:
         self._moved()
-        self.set_crop(Crop())
+        self.reset()
 
     def wheelEvent(self, ev) -> None:
         delta = ev.angleDelta().y() or ev.pixelDelta().y()
@@ -285,7 +294,7 @@ class CropCanvas(QWidget):
         elif ev.key() == Qt.Key_Minus:
             self.zoom_to(self.crop.zoom / 1.1)
         elif ev.key() == Qt.Key_0:
-            self.set_crop(Crop())
+            self.reset()
         else:
             super().keyPressEvent(ev)
 
@@ -314,9 +323,9 @@ class CropDialog(Chrome, QDialog):
         m = theme.WINDOW_SHADOW
         self.resize(820 + 2 * m, 660 + 2 * m)
 
-        start = (imagefit.from_config(card.config)
-                 if card.config.get("image") == path else Crop())
-        self.canvas = CropCanvas(card, image, start)
+        same = card.config.get("image") == path
+        self.canvas = CropCanvas(card, image, card.photo_crop() if same else Crop())
+        self.canvas.auto = not (same and isinstance(card.config.get("crop"), dict))
         self.canvas.changed.connect(self._changed)
         hud = self.canvas.hud
         self.zoom = hud.slider
@@ -364,6 +373,9 @@ class CropDialog(Chrome, QDialog):
 
         self._syncing = False
         self._changed()
+        # The clock's Photo face places a photo once it knows what's in it.
+        cutout.finder().ready.connect(self._placed)
+        self._placed(path)
         self.init_chrome(kinds=("close",))
         self.canvas.setFocus()
 
@@ -387,12 +399,26 @@ class CropDialog(Chrome, QDialog):
         iw, ih, cw, ch = self.canvas.dims()
         return imagefit.zoom_range(iw, ih, cw, ch)
 
+    def _placed(self, path: str) -> None:
+        if not self._gone and self.canvas.auto and path == self.path:
+            self.canvas.reset()
+
+    def _crop_to_save(self) -> Optional[dict]:
+        """None leaves the placing to the card. A photo put back in the middle
+        by hand is only worth saying for a card that would put it elsewhere."""
+        if self.canvas.auto:
+            return None
+        saved = imagefit.to_config(self.canvas.crop)
+        if saved is None and getattr(self.card, "places_photo", False):
+            saved = {"x": 0.5, "y": 0.5, "zoom": 1.0}
+        return saved
+
     def _changed(self) -> None:
         """Show the change on the desktop card, and keep the slider in step."""
         if self._gone:
             return
         self.card.config["image"] = self.path
-        saved = imagefit.to_config(self.canvas.crop)
+        saved = self._crop_to_save()
         if saved is None:
             self.card.config.pop("crop", None)
         else:
@@ -430,6 +456,7 @@ class CropDialog(Chrome, QDialog):
             return
         self.path = path
         self.canvas.set_image(img)
+        self._placed(path)
 
     def _remove(self) -> None:
         if not self._gone:
@@ -438,7 +465,7 @@ class CropDialog(Chrome, QDialog):
 
     def accept(self) -> None:
         if not self._gone:
-            self.card.set_image(self.path, imagefit.to_config(self.canvas.crop))
+            self.card.set_image(self.path, self._crop_to_save())
         super().accept()
 
     def reject(self) -> None:
