@@ -581,6 +581,11 @@ class WidgetCard(QWidget):
         except Exception:
             pass
 
+    def photo_crop(self) -> imagefit.Crop:
+        """Where the background picture sits: where it was put, or the middle.
+        A card can choose better for a picture nobody has placed."""
+        return imagefit.from_config(self.config)
+
     def _image_layer(self, p: QPainter, r: QRectF):
         """The background picture cut and scaled for this card, or None.
 
@@ -605,7 +610,7 @@ class WidgetCard(QWidget):
             self._say_image(f"file is gone: {src}")
             return None
 
-        crop = imagefit.from_config(self.config)
+        crop = self.photo_crop()
         t = p.worldTransform()
         dev = math.hypot(t.m11(), t.m12()) or 1.0
         key = (src, round(r.width(), 2), round(r.height(), 2), crop.key(),

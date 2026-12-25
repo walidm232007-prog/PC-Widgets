@@ -12,10 +12,10 @@ spares the app a run-time several times the model's size. Where Windows has no
 such file, or it can't run the model, there is no cut-out and the time is simply
 drawn on the photo.
 
-A photo takes about a quarter of a second, on a thread of its own, once: the
-result is kept, and fits any crop of the photo. The network answers on a 320 px
-square, so its soft outline is then pulled onto the photo's own edges with a
-guided filter (He, Sun and Tang, 2010).
+A photo takes about a second, on a thread of its own, once: the result is kept,
+and fits any crop of the photo. The network answers on a 320 px square, so it
+looks again, closer, at the subject's upper half, and the soft outline is then
+pulled onto the photo's own edges with a guided filter (He, Sun and Tang, 2010).
 """
 
 from __future__ import annotations
@@ -177,6 +177,81 @@ def _sharpen(photo: QImage, rough):
     return np.clip((fine - 0.25) / 0.5, 0.0, 1.0)
 
 
+def _look(network, photo: QImage, lift: float = 1.0):
+    """The network's outline of ``photo``, SIDE square and 0 to 1, or None if
+    it's sure of nothing. A ``lift`` below 1 brings the shadows up first."""
+    x = _rgb(photo.scaled(SIDE, SIDE, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)) ** lift
+    # Prepared as the network was trained: brightest at 1, then ImageNet's
+    # averages taken off.
+    x = x / max(1e-6, float(x.max()))
+    x = (x - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
+    y = network.run(x.transpose(2, 0, 1)[None])
+    low, high = float(y.min()), float(y.max())
+    return None if high < 0.5 else (y - low) / (high - low)
+
+
+def _look_again(network, photo: QImage, rough):
+    """The outline with what stands up from the subject added: a car's raised
+    doors, a hand in the air. At a look at the whole photo the network can miss
+    such parts altogether, and they are just what crosses the figures. So it
+    looks closer at the subject's upper half, left and right, and what it finds
+    there counts where the two looks otherwise agree and it joins the subject."""
+    sure = rough > 0.5
+    if not sure.any():
+        return rough
+    # The box of its bulk: a twig caught with it would stretch the plain one.
+    down, across = sure.sum(axis=1), sure.sum(axis=0)
+    rows = np.nonzero(down > 0.15 * down.max())[0]
+    cols = np.nonzero(across > 0.15 * across.max())[0]
+    top, tall = rows[0], rows[-1] + 1 - rows[0]
+    left, wide = cols[0], cols[-1] + 1 - cols[0]
+    y0, y1 = max(0, int(top - 0.5 * tall)), min(SIDE, int(top + 0.55 * tall))
+    out = rough
+    for x0, x1 in ((left - 0.1 * wide, left + 0.72 * wide), (left + 0.28 * wide, left + 1.1 * wide)):
+        x0, x1 = max(0, int(x0)), min(SIDE, int(x1))
+        if x1 - x0 < SIDE // 8 or y1 - y0 < SIDE // 8:
+            continue
+        fx, fy = photo.width() / SIDE, photo.height() / SIDE
+        part = photo.copy(int(x0 * fx), int(y0 * fy), max(1, int((x1 - x0) * fx)),
+                          max(1, int((y1 - y0) * fy)))
+        seen = _look(network, part, 0.5)
+        if seen is None:
+            continue
+        seen = _resized(seen, x1 - x0, y1 - y0)
+        here = sure[y0:y1, x0:x1]
+        if not here.any() or (seen[here] > 0.5).mean() < 0.85:
+            continue                      # taken by something else
+        whole = np.zeros_like(rough)
+        whole[y0:y1, x0:x1] = seen
+        joined = _joined(sure, whole > 0.4)
+        if joined.sum() > 1.6 * sure.sum():
+            continue                      # that's the scenery
+        out = np.maximum(out, np.where(joined, whole, 0.0))
+    return out
+
+
+def _resized(a, w: int, h: int):
+    g = np.ascontiguousarray((a * 255.0).astype(np.uint8))
+    img = QImage(g.data, g.shape[1], g.shape[0], g.shape[1], QImage.Format_Grayscale8).copy()
+    return _rgb(img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))[..., 0]
+
+
+def _joined(start, area):
+    """``start`` and every part of ``area`` reached from it."""
+    area = area | start
+    got = start
+    while True:
+        more = got.copy()
+        more[1:] |= got[:-1]
+        more[:-1] |= got[1:]
+        more[:, 1:] |= got[:, :-1]
+        more[:, :-1] |= got[:, 1:]
+        more &= area
+        if (more == got).all():
+            return got
+        got = more
+
+
 def find(photo: QImage, network=None) -> Optional[QImage]:
     """The photo's subject as an Alpha8 image - 255 on it, 0 off it - at most
     WORK px a side, or None if the photo isn't of any one thing."""
@@ -188,22 +263,18 @@ def find(photo: QImage, network=None) -> Optional[QImage]:
         size = QSize(max(1, round(photo.width() * WORK / longest)),
                      max(1, round(photo.height() * WORK / longest)))
     work = photo.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    x = _rgb(work.scaled(SIDE, SIDE, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
-    # Prepared as the network was trained: brightest at 1, then ImageNet's
-    # averages taken off.
-    x = x / max(1e-6, float(x.max()))
-    x = (x - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
     own = network is None
     network = network or _Network()
     try:
-        y = network.run(x.transpose(2, 0, 1)[None])
+        rough = _look(network, work)
+        if rough is not None:
+            rough = _look_again(network, work, rough)
     finally:
         if own:
             network.close()
-    low, high = float(y.min()), float(y.max())
-    if high < 0.5:                        # sure of nothing
+    if rough is None:                     # sure of nothing
         return None
-    alpha = _sharpen(work, (y - low) / (high - low))
+    alpha = _sharpen(work, rough)
     share = float(alpha.mean())
     if not LEAST <= share <= MOST:
         return None

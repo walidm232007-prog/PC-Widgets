@@ -52,13 +52,6 @@ STRETCHES = {
     "7": ((0.20, 0.98),), "8": ((0.20, 0.36), (0.64, 0.80)),
     "9": ((0.22, 0.40), (0.64, 0.78)),
 }
-# The time can be told while at least this much of each figure shows, and this
-# much of what sets it apart from any other figure; otherwise it moves in front.
-LEAST_SEEN = 0.12
-LEAST_APART = 0.27
-# In front, the figures are this much fainter where they cross the subject, so
-# the photo keeps its depth.
-VEILED = 0.42
 # The photo is shaded evenly until its brighter parts are down to this, so
 # white figures stand out on snow as on night.
 PHOTO_LEVEL = 0.56
@@ -201,8 +194,7 @@ class ClockWidget(WidgetCard):
         self._flip.finish()
         # The photo face: what was worked out for the photo as it's placed now.
         self._figures_kept: dict = {}
-        self._masks_kept: dict = {}
-        self._cover_kept = None     # (key, how much of each card pixel is subject)
+        self._placed_kept = None    # (key, where the photo was put for the time to show)
         self._front_kept = None     # (key, the subject cut from the photo)
         self._shade_kept = None     # (the picture's key, how dark to shade it)
         self._watching = False      # listening for the cut-out
@@ -668,6 +660,10 @@ class ClockWidget(WidgetCard):
     def needs_photo(self) -> bool:
         return self.face == "photo" and not self.config.get("image")
 
+    @property
+    def places_photo(self) -> bool:
+        return self.face == "photo"
+
     cut_out = True                  # False for the gallery's sample
 
     def _paint_photo(self, p, r: QRectF, now: datetime) -> None:
@@ -805,7 +801,7 @@ class ClockWidget(WidgetCard):
                      QImage.Format_ARGB32_Premultiplied)
         img.fill(Qt.transparent)
         placed = imagefit.place(photo.width(), photo.height(), card.width(), card.height(),
-                                imagefit.from_config(self.config))
+                                self.photo_crop())
         piece = imagefit.render_region(outline, placed, (0.0, 0.0, card.width(), card.height()), dev)
         if piece is not None:
             q = QPainter(img)
@@ -815,100 +811,70 @@ class ClockWidget(WidgetCard):
             q.end()
         return img
 
-    def readable(self, hhmm: str) -> bool:
-        """Whether the time can be told with the subject in front of it: some
-        of each figure shows, and enough of what sets it apart from the others
-        it might be. A 3 behind a car bonnet can be mostly in view and still
-        look like a 0; a 1 half behind someone's arm is plainly a 1."""
+    def photo_crop(self) -> imagefit.Crop:
+        """Where the photo sits: where it was put by hand, or else where the
+        time shows best round the subject."""
+        if self.face != "photo" or isinstance(self.config.get("crop"), dict):
+            return super().photo_crop()
         subject = self._subject()
         if subject is None:
-            return True
+            return super().photo_crop()
+        card = self.card_rect()
+        key = (subject[1].cacheKey(), card.width(), card.height())
+        if self._placed_kept is None or self._placed_kept[0] != key:
+            self._placed_kept = (key, self._best_crop(*subject))
+        return self._placed_kept[1]
+
+    def _best_crop(self, photo: QImage, outline: QImage) -> imagefit.Crop:
+        """The placement that leaves most of the time showing, with the top of
+        the subject - a face, a roof - on the card and the subject still large
+        in front of the figures."""
         import numpy as np
         card = self.card_rect()
-        key = (subject[1].cacheKey(), card.width(), card.height(),
-               imagefit.from_config(self.config).key(), self.config.get("font"))
-        if self._cover_kept is None or self._cover_kept[0] != key:
-            img = self._outline_on_card(*subject, 1.0)
-            a = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.width(), 4)
-            self._cover_kept = (key, 1.0 - a[..., 3].astype(np.float32) / 255.0, {})
-        clear, known = self._cover_kept[1:]
-        if hhmm not in known:
-            if len(known) > 7:
-                known.clear()
-            known[hhmm] = self._told_apart(hhmm, clear)
-        return known[hhmm]
-
-    def _told_apart(self, hhmm: str, clear) -> bool:
-        import numpy as np
-        card = self.card_rect()
-        _whole, each, scale, box = self._tall(hhmm)
-        digits = hhmm.replace(":", "")
-        for i, (ch, shape) in enumerate(zip(digits, each)):
-            # What it could be, where it stands: 10, 11 and 12 are the only
-            # hours of two figures, and minutes stop at 59.
-            if len(digits) == 4 and i < 2:
-                could = "1" if i == 0 else "012"
-            else:
-                could = "0123456789" if i == len(digits) - 1 else (
-                    "012345" if i == len(digits) - 2 else "123456789")
-            b = shape.boundingRect()
-            wide = int(math.ceil(b.width())) + 24
-            x0 = int(round(b.center().x() - card.left() - wide / 2.0))
-            y0 = int(round(box.top() - card.top()))
-            mine = self._figure_mask(ch, scale, box.height(), wide)
-            seen = np.zeros_like(mine)          # the card there, 1 where clear
-            h = min(seen.shape[0], clear.shape[0] - y0)
-            l, r = max(0, x0), min(clear.shape[1], x0 + wide)
-            seen[:h, l - x0:r - x0] = clear[y0:y0 + h, l:r]
-            if (mine * seen).sum() < LEAST_SEEN * mine.sum():
-                return False
-            for other in could:
-                if other == ch:
-                    continue
-                apart = np.abs(mine - self._figure_mask(other, scale, box.height(), wide))
-                if (apart * seen).sum() < LEAST_APART * apart.sum():
-                    return False
-        return True
-
-    def _figure_mask(self, ch: str, scale: float, tall: float, wide: int):
-        """A figure by itself, centred in a strip ``wide`` across, 0 to 1."""
-        import numpy as np
-        key = (ch, round(scale, 4), tall, wide, self.config.get("font"))
-        kept = self._masks_kept.get(key)
-        if kept is None:
-            shape = letters.outline(self._digital_font(100), ch, QPointF(0, 0))
-            shape = self._stretched(ch, shape, shape.boundingRect(), scale, 0.0,
-                                    QRectF(0, 0, wide, tall))
-            img = QImage(wide, int(math.ceil(tall)), QImage.Format_ARGB32_Premultiplied)
-            img.fill(Qt.transparent)
-            q = QPainter(img)
-            q.setRenderHint(QPainter.Antialiasing, True)
-            q.translate(wide / 2.0 - shape.boundingRect().center().x(), 0)
-            q.fillPath(shape, Qt.black)
-            q.end()
-            a = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), wide, 4)
-            kept = a[..., 3].astype(np.float32) / 255.0
-            if len(self._masks_kept) > 160:
-                self._masks_kept.clear()
-            self._masks_kept[key] = kept
-        return kept
-
-    def time_in_front(self, hhmm: str) -> bool:
-        return not self.readable(hhmm)
+        cw, ch = card.width(), card.height()
+        side = 160
+        small = outline.convertToFormat(QImage.Format_ARGB32_Premultiplied).scaled(
+            side, side, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        mask = np.frombuffer(small.constBits(), np.uint8).reshape(side, side, 4)[..., 3] / 255.0
+        rows = np.nonzero(mask.mean(axis=1) > 0.02)[0]
+        if not len(rows):
+            return imagefit.Crop()
+        head = rows[0] / side
+        columns = mask.sum(axis=0) / mask.sum()
+        middles = (np.arange(side) + 0.5) / side
+        _whole, _each, _scale, box = self._tall("10:00")
+        # Points spread over the figures, in card pixels: 4 figures of 6 x 24.
+        gx = box.left() - card.left() + (np.arange(24) + 0.5) / 24 * box.width()
+        gy = box.top() - card.top() + (np.arange(24) + 0.5) / 24 * box.height()
+        best, best_score = imagefit.Crop(), None
+        for zoom in (1.0, 1.12, 1.25):
+            for y in np.linspace(0.0, 1.0, 21):
+                for x in np.linspace(0.0, 1.0, 21):
+                    crop = imagefit.Crop(float(x), float(y), zoom)
+                    left, top, w, h = imagefit.place(photo.width(), photo.height(), cw, ch, crop)
+                    u = np.clip(((gx - left) / w * side).astype(int), 0, side - 1)
+                    v = np.clip(((gy - top) / h * side).astype(int), 0, side - 1)
+                    hid = mask[np.ix_(v, u)]
+                    figures = 1.0 - hid.reshape(24, 4, 6).mean(axis=(0, 2))
+                    # Half of a figure showing is plenty; past that it's the
+                    # subject that would be pushed out of the picture.
+                    score = np.minimum(figures, 0.5).mean() + np.minimum(figures, 0.5).min()
+                    score -= 2.0 * max(0.0, 0.04 - (top + head * h) / ch)
+                    score -= 1.5 * max(0.0, 0.35 - hid.mean())
+                    across = left + middles * w
+                    score -= 0.8 * columns[(across < 0) | (across > cw)].sum()
+                    score -= 0.15 * (zoom - 1.0) + 0.05 * (abs(x - 0.5) + abs(y - 0.5))
+                    if best_score is None or score > best_score:
+                        best, best_score = crop, score
+        return imagefit.normalise(photo.width(), photo.height(), cw, ch, best)
 
     def paint_live(self, p, r: QRectF) -> None:
-        """The subject, over the figures: the photo again, cut to its outline.
-        When it would hide too much of the time it's laid on faintly instead,
-        and the time shows through it, in front."""
+        """The subject, over the figures: the photo again, cut to its outline."""
         if self.face != "photo" or self._shown is None:
             return
         subject = self._subject()
         if subject is None:
             return
-        show = VEILED if self.time_in_front(self._shown[1]) else 1.0
-        if self._fade.active and self._prev is not None:
-            before = VEILED if self.time_in_front(self._prev[1]) else 1.0
-            show = before + (show - before) * self._fade.value
         card = self.card_rect()
         t = p.worldTransform()
         dev = (math.hypot(t.m11(), t.m12()) or 1.0) * p.device().devicePixelRatioF()
@@ -918,7 +884,7 @@ class ClockWidget(WidgetCard):
         except OSError:
             return
         key = (path, stamp, subject[1].cacheKey(), card.width(), card.height(), round(dev, 3),
-               imagefit.from_config(self.config).key())
+               self.photo_crop().key())
         kept = self._front_kept
         if kept is None or kept[0] != key:
             mask = self._outline_on_card(*subject, dev)
@@ -946,7 +912,6 @@ class ClockWidget(WidgetCard):
             # covers a figure, then.
             clip = clip.intersected(self._tall(self._shown[1])[0])
         p.setClipPath(clip)
-        p.setOpacity(p.opacity() * show)
         p.drawImage(QRectF(card.left(), card.top(), kept[1].width() / dev,
                            kept[1].height() / dev), kept[1])
         p.restore()

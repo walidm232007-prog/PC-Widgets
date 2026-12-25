@@ -165,12 +165,16 @@ Right-click the clock → **Face → Photo** and choose a picture; **Move or zoo
 photo…** places it.
 
 - *Finding the subject.* A 4.6 MB neural network (U²-Netp) picks it out, on your
-  PC: the photo goes nowhere. It takes about half a second, once for each photo.
+  PC: the photo goes nowhere. It takes about a second, once for each photo.
   Windows' own `onnxruntime.dll` runs it. Where Windows has none, or the photo
   isn't of any one thing, the time is drawn on the photo.
-- *Staying readable.* At each minute the clock checks that every figure can still
-  be told from the others it might be. When the subject hides too much, the time
-  comes through in front of it, fainter where the two cross.
+- *What stands up from it.* A look at the whole photo can miss a raised arm or a
+  car's open doors, so the network looks again, closer, at the subject's upper
+  half. What it finds counts only if it joins the subject.
+- *Showing the time.* The subject always stands in front. A photo you haven't
+  placed is put where most of the time shows round it, with the top of the
+  subject on the card. Move it yourself and it stays where you put it;
+  double-click in the editor to hand it back.
 - *Bright photos* are shaded, evenly and only as far as white figures need.
 
 The parts are `widgets/core/cutout.py` and the Photo section of
