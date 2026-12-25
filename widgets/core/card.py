@@ -732,7 +732,7 @@ class WidgetCard(QWidget):
         self.update()
 
     def reset_appearance(self) -> None:
-        for key in ("bg", "fg", "fill", "text", "image", "crop"):
+        for key in ("bg", "fg", "fill", "text", "image", "crop", "stretch"):
             self.config.pop(key, None)
         self.palette_ = self._effective_palette()
         self.on_appearance_changed()

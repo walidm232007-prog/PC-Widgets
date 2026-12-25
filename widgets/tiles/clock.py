@@ -29,7 +29,7 @@ from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QTransform,
 )
 
-from ..core import cutout, imagefit, letters
+from ..core import cutout, imagefit, letters, numerals
 from ..core.card import PAD, RADIUS, Fader, WidgetCard, squircle
 
 # The time's typography, offered in the right-click menu. Qt synthesises any
@@ -42,9 +42,10 @@ TIME_WEIGHTS = (
 TIME_WIDTHS = (("Condensed", 78), ("Normal", 100), ("Wide", 122), ("Extra wide", 140))
 DEFAULT_WEIGHT = QFont.DemiBold
 
-# The Photo face. Its figures are stretched to the card's height the way Apple's
-# are: only where a figure's strokes run upright, so the strokes across keep
-# their thickness. For each, those stretches as fractions of its height.
+# The Photo face. Its figures are drawn for the height they're stretched to
+# (core/numerals.py). In a font picked for the card they're stretched instead,
+# only where a figure's strokes run upright, so the strokes across keep their
+# thickness. For each, those stretches as fractions of its height.
 STRETCHES = {
     "0": ((0.28, 0.72),), "1": ((0.40, 0.98),), "2": ((0.26, 0.80),),
     "3": ((0.22, 0.38), (0.62, 0.78)), "4": ((0.05, 0.58),),
@@ -58,6 +59,8 @@ PHOTO_LEVEL = 0.56
 # How much more white than usual the figures take over a photo: less than the
 # other cards' text, which is a quarter their size (letters.PHOTO_WASH).
 PHOTO_FIGURES = 0.14
+# The least the time can be pulled in to, over the card's width.
+NARROWEST = 0.55
 
 # Apple's clock orange - the second hand on every Mac clock face.
 ORANGE = "#ff9500"
@@ -666,6 +669,39 @@ class ClockWidget(WidgetCard):
 
     cut_out = True                  # False for the gallery's sample
 
+    @property
+    def stretch(self) -> tuple:
+        """The time's width and height, over the room there is on the card. It
+        fills the card unless it's been pulled smaller; it's never shorter than
+        its figures' own proportions, whatever this says."""
+        raw = self.config.get("stretch")
+        try:
+            across, down = (float(v) for v in raw)
+        except (TypeError, ValueError):
+            return 1.0, 1.0
+        if not (math.isfinite(across) and math.isfinite(down)):
+            return 1.0, 1.0
+        return min(1.0, max(NARROWEST, across)), min(1.0, max(0.0, down))
+
+    def stretch_to(self, across: float, down: float) -> None:
+        """Set it without saving, while its corner is being dragged."""
+        across, down = min(1.0, max(NARROWEST, across)), min(1.0, max(0.0, down))
+        if across > 0.985 and down > 0.985:
+            self.config.pop("stretch", None)        # the usual size
+        else:
+            self.config["stretch"] = [round(across, 3), round(down, 3)]
+        self.update()
+
+    def stretch_box(self):
+        """(the box round the time, its width and height over the room there is),
+        or None where there's no time to stretch."""
+        if self.face != "photo" or self._shown is None:
+            return None
+        whole, _each, box, down = self._tall(self._shown[1])
+        b = whole.boundingRect()
+        return (QRectF(b.left(), box.top(), b.width(), box.height()),
+                self.stretch[0], down)
+
     def _paint_photo(self, p, r: QRectF, now: datetime) -> None:
         if self._shown is None:
             self._shown = self._block(now)
@@ -681,48 +717,61 @@ class ClockWidget(WidgetCard):
         self.figure(p, self._tall(self._shown[1])[0], colour, t, wash)
 
     def _tall(self, hhmm: str):
-        """The time as one shape filling the card, the shape of each figure by
-        itself, how much the font's were enlarged, and the box they fill."""
+        """The time as one shape hung from the top of the card, the shape of each
+        figure by itself, the box they fill, and its height over the card's room."""
         card = self.card_rect()
         note = 0.0 if self.config.get("image") else 14.0
-        key = (hhmm, card.width(), card.height(), note, self.config.get("font"))
+        key = (hhmm, card.width(), card.height(), note, self.config.get("font"),
+               self.stretch)
         kept = self._figures_kept.get(key)
         if kept is not None:
             return kept
         small = self.size_class == "small"
         box = card.adjusted(17 if small else 26, 19, -17 if small else -26, -19 - note)
-        f = self._digital_font(100)
-        zero = letters.outline(f, "0", QPointF(0, 0)).boundingRect()
-        gap = zero.width() * 0.17
-        # Side by side first, at the font's own proportions.
-        placed, x = [], 0.0
-        for ch in hhmm:
-            shape = letters.outline(f, ch, QPointF(0, 0))
-            b = shape.boundingRect()
-            w = zero.width() * 0.25 if ch == ":" else b.width()
-            placed.append((ch, shape, b, x))
-            x += w + gap
         # Sized as if every figure were a 0, so the time doesn't grow and shrink
         # from one minute to the next.
-        full = (len(hhmm) - 1) * (zero.width() + gap) + zero.width() * 0.25
-        scale = min(box.width() / full, box.height() / zero.height())
-        left = box.center().x() - (x - gap) * scale / 2.0
+        from ..core import typography
+        own = self.config.get("font") not in typography.FONT_CHOICES
+        gap, dot = (numerals.GAP, numerals.COLON) if own else (0.17, 0.25)
+        zero = None if own else letters.outline(
+            self._digital_font(100), "0", QPointF(0, 0)).boundingRect()
+        across = (len(hhmm) - 1) * (1.0 + gap) + dot
+        natural = numerals.NATURAL if own else zero.height() / zero.width()
+        pulled = self.stretch
+        w0 = min(box.width() / across, box.height() / natural) * pulled[0]
+        down = max(pulled[1], w0 * natural / box.height())
+        box.setHeight(box.height() * down)
+
+        placed, x = [], 0.0             # (figure, its shape or None, left)
+        for ch in hhmm:
+            shape, w = None, dot
+            if own:
+                w = numerals.width(ch)
+            elif ch != ":":
+                shape = letters.outline(self._digital_font(100), ch, QPointF(0, 0))
+                w = shape.boundingRect().width() / zero.width()
+            placed.append((ch, shape, x))
+            x += w + gap
+        left = box.center().x() - (x - gap) * w0 / 2.0
         whole, each = QPainterPath(), []
         whole.setFillRule(Qt.WindingFill)
-        for ch, shape, b, x in placed:
-            at = left + x * scale
+        for ch, shape, x in placed:
+            at = left + x * w0
             if ch == ":":
-                d = zero.width() * 0.25 * scale
+                d = dot * w0
                 for y in (0.34, 0.66):
                     whole.addEllipse(QPointF(at + d / 2, box.top() + box.height() * y), d / 2, d / 2)
                 continue
-            shape = self._stretched(ch, shape, b, scale, at, box)
+            if own:
+                shape = numerals.figure(ch, w0, box.height()).translated(at, box.top())
+            else:
+                shape = self._stretched(ch, shape, shape.boundingRect(), w0 / zero.width(), at, box)
             whole.addPath(shape)
             each.append(shape)
         if len(self._figures_kept) > 7:
             self._figures_kept.clear()
-        self._figures_kept[key] = (whole, each, scale, box)
-        return whole, each, scale, box
+        kept = self._figures_kept[key] = (whole, each, box, down)
+        return kept
 
     @staticmethod
     def _stretched(ch: str, shape: QPainterPath, b: QRectF, scale: float, left: float,
@@ -820,7 +869,7 @@ class ClockWidget(WidgetCard):
         if subject is None:
             return super().photo_crop()
         card = self.card_rect()
-        key = (subject[1].cacheKey(), card.width(), card.height())
+        key = (subject[1].cacheKey(), card.width(), card.height(), self.stretch)
         if self._placed_kept is None or self._placed_kept[0] != key:
             self._placed_kept = (key, self._best_crop(*subject))
         return self._placed_kept[1]
@@ -842,7 +891,7 @@ class ClockWidget(WidgetCard):
         head = rows[0] / side
         columns = mask.sum(axis=0) / mask.sum()
         middles = (np.arange(side) + 0.5) / side
-        _whole, _each, _scale, box = self._tall("10:00")
+        _whole, _each, box, _down = self._tall("10:00")
         # Points spread over the figures, in card pixels: 4 figures of 6 x 24.
         gx = box.left() - card.left() + (np.arange(24) + 0.5) / 24 * box.width()
         gy = box.top() - card.top() + (np.arange(24) + 0.5) / 24 * box.height()
@@ -982,9 +1031,10 @@ class ClockWidget(WidgetCard):
             a.triggered.connect(lambda: appearance._pick_image(self))
             menu.addAction(a)
             if self.config.get("image"):
-                a = QAction("Move or zoom photo…", menu)
-                a.triggered.connect(lambda: appearance._adjust_image(self))
-                menu.addAction(a)
+                for name in ("Stretch the time…", "Move or zoom photo…"):   # one editor
+                    a = QAction(name, menu)
+                    a.triggered.connect(lambda: appearance._adjust_image(self))
+                    menu.addAction(a)
 
     def _pick_face(self, key: str) -> None:
         """A face picked from the menu. The Photo face is nothing without a

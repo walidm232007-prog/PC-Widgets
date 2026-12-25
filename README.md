@@ -193,6 +193,13 @@ photo…** places it.
   placed is put where most of the time shows round it, with the top of the
   subject on the card. Move it yourself and it stays where you put it;
   double-click in the editor to hand it back.
+- *Stretching the time.* Right-click → **Stretch the time…** and drag the corner
+  of the outline: down for taller figures, in for narrower ones. Double-click the
+  corner to fill the card again. The figures (`widgets/core/numerals.py`) are
+  drawn for the height they're given instead of being a font pulled out of shape:
+  their curves and the width of their strokes stay the same, and only the straight
+  sides get longer. A font picked for the card is stretched as well as a font can
+  be.
 - *Bright photos* are shaded, evenly and only as far as white figures need.
 
 The parts are `widgets/core/cutout.py` and the Photo section of
