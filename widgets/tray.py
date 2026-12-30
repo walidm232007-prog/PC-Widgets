@@ -5,13 +5,13 @@ The tray icon: click it for the app window, right-click for the quick menu -
 add widgets, switch presets, switch theme, change layer, quit. Also hosts the
 global hotkey, because ``RegisterHotKey`` needs a window handle to deliver
 ``WM_HOTKEY`` to and the tray owns a hidden one for exactly this purpose. The
-same hidden window is
-how a second launch of the app reaches this one (see :mod:`main`).
+same hidden window is how a second launch of the app reaches this one, and how
+one started by Send to hands over its files (see :mod:`main`).
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, Qt
+from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
@@ -42,6 +42,8 @@ class _HotkeyFilter(QAbstractNativeEventFilter):
         self.callback = callback
         self.show_msg = show_msg
         self.on_show = on_show
+        self.more = {}                  # other hotkeys' ids, and what they call
+        self.on_paths = None            # what "Send to" sent
 
     def nativeEventFilter(self, event_type, message):
         try:
@@ -52,6 +54,15 @@ class _HotkeyFilter(QAbstractNativeEventFilter):
                 msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
                 if msg.message == winapi.WM_HOTKEY and msg.wParam == self.hotkey_id:
                     self.callback()
+                elif msg.message == winapi.WM_HOTKEY and msg.wParam in self.more:
+                    self.more[msg.wParam]()
+                elif msg.message == winapi.WM_COPYDATA and self.on_paths:
+                    got = winapi.received_paths(msg.lParam)
+                    if got is not None:
+                        # The program that sent them waits for the answer, so
+                        # they're looked at after it has it.
+                        QTimer.singleShot(0, lambda: self.on_paths(got))
+                        return True, 1
                 elif self.show_msg and msg.message == self.show_msg and self.on_show:
                     self.on_show()
                     return True, 0
@@ -59,6 +70,8 @@ class _HotkeyFilter(QAbstractNativeEventFilter):
             pass
         return False, 0
 
+
+VK_S = 0x53
 
 _tray: "WidgetTray | None" = None      # the board's tray icon, once there is one
 
@@ -83,6 +96,7 @@ class WidgetTray(QSystemTrayIcon):
         self._hk_window: QWidget | None = None
         self._hk_filter: _HotkeyFilter | None = None
         self._hk_id = 0
+        self._shelf_key = False          # is Ctrl+Alt+S ours at the moment
         self._window = None
         self._welcome = None             # the first-run welcome while it's open
         self._menu: QMenu | None = None
@@ -446,11 +460,52 @@ class WidgetTray(QSystemTrayIcon):
         self._hk_filter = _HotkeyFilter(
             hotkey_id, self.board.toggle_peek,
             winapi.register_message(winapi.SHOW_MESSAGE), self.show_window)
+        self._hk_filter.more[hotkey_id + 1] = self.open_shelf
+        self._hk_filter.on_paths = self.take_paths
         self.app.installNativeEventFilter(self._hk_filter)
+        self._sync_shelf_key()
+        self.board.prefs_changed.connect(self._sync_shelf_key)
         return ok
+
+    def _sync_shelf_key(self) -> None:
+        """Ctrl+Alt+S is taken only while the Shelf is on, and never where it
+        types a letter."""
+        if self._hk_window is None:
+            return
+        want = self.board.state.shelf_enabled and self.board.island is not None
+        if want == self._shelf_key:
+            return
+        hwnd = int(self._hk_window.winId())
+        if want:
+            self._shelf_key = not winapi.altgr_types(VK_S) and winapi.register_hotkey(
+                hwnd, self._hk_id + 1, winapi.MOD_CONTROL | winapi.MOD_ALT, VK_S)
+        else:
+            winapi.unregister_hotkey(hwnd, self._hk_id + 1)
+            self._shelf_key = False
+
+    # -- the Shelf ---------------------------------------------------------- #
+    def open_shelf(self) -> None:
+        if self.board.island is not None:
+            self.board.island.summon()
+
+    def take_paths(self, paths) -> None:
+        """Files from Explorer's Send to menu."""
+        island = self.board.island
+        if island is None:
+            self.showMessage("The Shelf is off",
+                             "Turn it on in Settings › Shelf, then send the file again.",
+                             self.icon(), 6000)
+        elif not paths:
+            island.summon()
+        elif not island.receive(paths):
+            self.showMessage("PC Widgets", "The Shelf couldn't find what was sent.",
+                             self.icon(), 5000)
 
     def remove_hotkey(self) -> None:
         if self._hk_window is not None and self._hk_id:
             winapi.unregister_hotkey(int(self._hk_window.winId()), self._hk_id)
+            if self._shelf_key:
+                winapi.unregister_hotkey(int(self._hk_window.winId()), self._hk_id + 1)
+                self._shelf_key = False
         if self._hk_filter is not None:
             self.app.removeNativeEventFilter(self._hk_filter)

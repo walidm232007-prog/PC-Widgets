@@ -3,7 +3,8 @@ startup.py
 ==========
 Shortcuts: one in the Startup folder so the board comes back when the PC does,
 one on the Desktop and one in the Start menu so it can be launched, searched
-for or pinned like any other app.
+for or pinned like any other app. And "Shelf" in Explorer's Send to menu, which
+is only a folder of shortcuts too.
 
 The Startup *folder* is used rather than a registry Run key or a scheduled
 task. All three work without admin, but only this one is somewhere the user can
@@ -19,7 +20,8 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Optional
+import threading
+from typing import Callable, Optional
 
 from . import paths
 
@@ -28,6 +30,8 @@ LNK = f"{APP_NAME}.lnk"
 # Starting with Windows brings the widgets back without opening the app window;
 # every other launcher opens it.
 BACKGROUND = "--background"
+# Explorer adds the paths of what was sent after this.
+SHELF = "--shelf"
 
 
 def start_menu_dir() -> str:
@@ -66,6 +70,11 @@ def app_link() -> str:
     to double-click. Installed, the program folder is the place.
     """
     return os.path.join(paths.install_dir(), LNK)
+
+
+def send_to_link() -> str:
+    return os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows",
+                        "SendTo", "Shelf.lnk")
 
 
 def icon_path() -> Optional[str]:
@@ -175,3 +184,47 @@ def create_start_menu_shortcut() -> Optional[str]:
 
 def create_app_shortcut() -> Optional[str]:
     return app_link() if _make_shortcut(app_link()) else None
+
+
+# --------------------------------------------------------------------------- #
+#  Explorer's Send to menu
+# --------------------------------------------------------------------------- #
+_send_to_busy = threading.Lock()
+
+
+def _send_to_state() -> str:
+    """The Shelf entry in Send to: "none", "ours", "old" - ours, but of a copy
+    of the app somewhere else - or "other", which belongs to something else."""
+    try:
+        with open(send_to_link(), "rb") as fh:
+            data = fh.read().lower()
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "other"
+    if SHELF.encode("utf-16-le") not in data:
+        return "other"
+    root = paths.install_dir().lower().encode("utf-16-le")
+    return "ours" if root in data else "old"
+
+
+def sync_send_to(wanted: Callable[[], bool], made: bool) -> bool:
+    """Put "Shelf" in Send to, or take it out. True if it is there now.
+
+    ``made`` says it was put there before: if it's gone since, somebody deleted
+    it, and it isn't put back. Slow, for a thread; ``wanted`` is asked once any
+    earlier change is done, so the last word wins.
+    """
+    with _send_to_busy:
+        state = _send_to_state()
+        if state == "other":
+            return False
+        if not wanted():
+            if state != "none":
+                _remove(send_to_link())
+            return False
+        if state == "ours":
+            return True
+        if (state == "none" and made) or not os.path.isdir(os.path.dirname(send_to_link())):
+            return False
+        return _make_shortcut(send_to_link(), SHELF)

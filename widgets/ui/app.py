@@ -1683,7 +1683,9 @@ class SettingsPage(QWidget):
         self.shelf.toggled.connect(board.set_shelf)
         shelf.add(setting_row("save", "#ffd60a", "Shelf",
                               "Drag files to the top of your main display to keep them "
-                              "handy, then drag them out where you need them.",
+                              "handy, then drag them out where you need them."
+                              + ("" if winapi.altgr_types(0x53) else
+                                 " Ctrl+Alt+S opens it."),
                               self.shelf), self.INSET)
 
         dock = self._group(col, "Glass Dock")

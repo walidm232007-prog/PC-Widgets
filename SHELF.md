@@ -181,6 +181,31 @@ reach another drive. If the file has gone from where it was, it was moved, and i
 leaves the Shelf. If it is still there, it stays. The Shelf itself deletes nothing
 either way.
 
+## Send to, and Ctrl+Alt+S
+
+*Send to* is a folder of shortcuts, and Explorer adds the paths of what was sent
+to the shortcut's command line. Ours runs `--shelf`. If the app is already
+running, that second launch hands the paths over with `WM_COPYDATA`, to the same
+hidden window a second launch knocks on, and ends. Otherwise it becomes the app,
+without its window. Any program could send that message, so its size and marker
+are checked, and all it can do is put a file that exists on the Shelf.
+
+The shortcut is put there when the Shelf is on and taken out when it's switched
+off or the app is uninstalled. One somebody deleted isn't put back at the next
+start, and a "Shelf" that isn't ours is never touched.
+
+*Ctrl+Alt+S* opens the Shelf even when it's empty, with a dashed frame saying
+where to drop. Differences from opening it with the pointer:
+
+- it stays until the pointer has been on it and left, or the keys are pressed
+  again, and lets clicks through until the pointer arrives;
+- it is a drop target as it stands. A drag comes straight on to it, with no need
+  to touch the edge, and it keeps its size, with a yellow edge;
+- a drop shows as a tile, so the island doesn't announce it as well.
+
+AltGr is Ctrl+Alt to Windows, so on a keyboard where AltGr+S types a letter the
+keys aren't taken. Nor are they while the Shelf is off.
+
 ## Where things are kept
 
 - The list: `shelf.json` beside `board.json` in `%APPDATA%\PCWidgets`, with a
@@ -199,9 +224,8 @@ either way.
 - **M3 (done):** files out the way Explorer does it: dragged within a drive they move,
   and leave the Shelf; across drives they copy, and stay. Files on removable
   drives are copied in. Copies leave the Shelf folder when moved out.
-- **M4:** Explorer's Send to menu gets "Shelf". That needs the second launch to
-  hand its paths to the running copy; today it only knocks. Ctrl+Alt+S opens
-  the Shelf as an ordinary drop target. README.
+- **M4 (done):** "Shelf" in Explorer's Send to menu, Ctrl+Alt+S, and a section in
+  the README.
 
 ## Testing without a mouse
 

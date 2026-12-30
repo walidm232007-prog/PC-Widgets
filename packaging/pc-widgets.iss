@@ -237,7 +237,7 @@ end;
 
 { The app can make the same shortcuts itself after install (Settings, the tray
   menu), and the uninstaller only knows about the ones it made. So on uninstall
-  every "PC Widgets" shortcut in those three places that points into this
+  every shortcut of ours in those places that points into this
   install goes - and one that points anywhere else, such as a copy run from a
   checkout with Python, is left alone. }
 procedure RemoveOwnShortcut(Path: String);
@@ -264,5 +264,7 @@ begin
     RemoveOwnShortcut(ExpandConstant('{userstartup}\{#AppName}.lnk'));
     RemoveOwnShortcut(ExpandConstant('{autodesktop}\{#AppName}.lnk'));
     RemoveOwnShortcut(ExpandConstant('{autoprograms}\{#AppName}.lnk'));
+    { "Shelf" in Explorer's Send to menu, which the app puts there itself. }
+    RemoveOwnShortcut(ExpandConstant('{usersendto}\Shelf.lnk'));
   end;
 end;

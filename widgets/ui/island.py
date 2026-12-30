@@ -12,7 +12,9 @@ click all day:
   the pointer is inside the open Shelf, and at no other time. The small pill is
   see-through to clicks, so its hover is read from the pointer's position, not
   from mouse events it never gets;
-- it opens only for a pointer that stays on it;
+- it opens only for a pointer that stays on it, or for Ctrl+Alt+S. Opened with
+  the keys it waits for the pointer to come and go again, takes files anywhere
+  on it, and shows even with nothing on it;
 - it isn't there at all over a full-screen app.
 
 The window never changes size. Growing and shrinking are painted, on the main
@@ -159,6 +161,8 @@ class Island(QWidget):
         self.over = False               # and is right over the island
         self.landed = False
         self.opened = False
+        self.summoned = False           # opened with the keys: a drop target as it is
+        self.visited = False            # and the pointer has been on it since
         self.away = False               # a full-screen app has the display
         self.dragging = False           # a file is on its way out of the Shelf
         self.offer: List[str] = []      # paths or names being dragged in
@@ -293,6 +297,8 @@ class Island(QWidget):
     def _mode(self) -> str:
         if self.away:
             return "hidden"
+        if self.summoned:
+            return "open"
         if self.coming:
             return "over" if self.over else "target"
         if not self.shelf.items:
@@ -304,10 +310,12 @@ class Island(QWidget):
     def sync(self) -> None:
         """Work out what to draw and set off for it."""
         now = self.now()
+        if not self.opened:
+            self.summoned = self.visited = False
         mode, was = self._mode(), self.mode
         still = not winapi.animations_enabled()
         if mode == "hidden":
-            self.opened = False
+            self.opened = self.summoned = False
             self.shown.to(now, 0, jump=still or self.away)
         else:
             w, h, r = SIZES[mode]
@@ -319,8 +327,9 @@ class Island(QWidget):
             unseen = self.shown.at(now)[0] <= 0.01
             self.size_.to(now, w, h, r, jump=still or unseen)
             self.shown.to(now, 1, jump=still)
-            yellow = mode in ("target", "over")
-            self.edge.to(now, {"target": 1.5, "over": 2}.get(mode, 1), 1 if yellow else 0,
+            yellow = self.coming
+            self.edge.to(now, {"target": 1.5, "over": 2}.get(mode, 2 if yellow else 1),
+                         1 if yellow else 0,
                          1 if mode in ("over", "open") else 0, jump=still or unseen)
         if mode != was:
             self.mode = mode
@@ -362,7 +371,7 @@ class Island(QWidget):
         self.away = bool(on)
         if on:
             self._forget_drag()
-            self.opened = self.landed = False
+            self.opened = self.summoned = self.landed = False
             self._busy_until = 0.0
         self.sync()
 
@@ -372,8 +381,9 @@ class Island(QWidget):
 
     # -- a drag coming in --------------------------------------------------- #
     def _armed(self) -> None:
-        if self.dragging:
-            # One of its own files on its way out.
+        if self.dragging or self.summoned:
+            # One of its own files on its way out; or it is open and takes the
+            # drag as it is.
             self.watch.stand_down()
             return
         self._let_go.stop()
@@ -424,12 +434,13 @@ class Island(QWidget):
     # What Windows calls, through oledrop.DropTarget. x and y are physical.
     def drag_enter(self, data, _keys, x, y, allowed) -> int:
         self._nothing.stop()
-        if self.dragging or not self.arming:
+        if self.dragging or not (self.arming or self.summoned):
             return oledrop.NONE
         offer = oledrop.read_offer(data)
         if not offer.has_files or not oledrop.pick_effect(allowed):
             # Not from in here: Windows is in the middle of asking.
-            QTimer.singleShot(0, lambda: self._stand_down(again=False))
+            if not self.summoned:
+                QTimer.singleShot(0, lambda: self._stand_down(again=False))
             return oledrop.NONE
         self._grace.stop()
         self.coming = True
@@ -451,7 +462,10 @@ class Island(QWidget):
     def drag_leave(self) -> None:
         if self.coming:
             self.over = False
-            self._grace.start(round(GRACE * 1000))
+            if self.summoned:
+                self.coming = False
+            else:
+                self._grace.start(round(GRACE * 1000))
             self.sync()
 
     def drop(self, data, _keys, _x, _y, _allowed) -> int:
@@ -468,13 +482,29 @@ class Island(QWidget):
         if added is None or not (added.items or added.already):
             self.sync()
             return oledrop.NONE
-        self.land(added)
+        self._arrived(added)
         return oledrop.COPY | oledrop.LINK
 
     def _is_over(self, x, y) -> bool:
         # A little slack, and the gap above it: the pointer pressed against
         # the top edge is over the island as far as anyone can tell.
         return self.body().adjusted(-4, -TOP, 4, 4).contains(self._local(x, y))
+
+    def _arrived(self, added) -> None:
+        """Say what arrived, unless the open Shelf is there to show it."""
+        if self.opened:
+            self.scroll = 0.0
+            self.sync()
+        else:
+            self.land(added)
+
+    def receive(self, paths: Sequence[str]) -> bool:
+        """Files from Explorer's Send to menu. False if none could be kept."""
+        added = self.shelf.add_paths(paths)
+        if not (added.items or added.already):
+            return False
+        self._arrived(added)
+        return True
 
     def land(self, added) -> None:
         """Files arrived: say what, bounce the count in, then settle."""
@@ -532,13 +562,17 @@ class Island(QWidget):
         if self.away or self.arming or self.dragging:
             return
         now, at = self.now(), self._local(pos.x(), pos.y())
-        inside = self.mode != "hidden" and self.body().contains(at)
+        body = self.body().adjusted(-4, -TOP, 4, 4) if self.summoned else self.body()
+        inside = self.mode != "hidden" and body.contains(at)
         if self.opened:
             # Solid only under the pointer: its shadow, and everything round
             # it, belong to the window beneath.
             self._pass_clicks(not inside and self.pressed is None)
             if inside or self.pressed is not None:
                 self.off_since = None
+                self.visited = True
+            elif self.summoned and not self.visited:
+                pass                    # the pointer is still on its way
             elif self.off_since is None:
                 self.off_since = now
                 self._set_hover("")
@@ -552,6 +586,20 @@ class Island(QWidget):
         elif now - self.on_since >= DWELL:
             self.open_shelf()
 
+    def summon(self) -> None:
+        """Ctrl+Alt+S: open, with or without anything on it, or close again."""
+        if self.away or self.arming or self.dragging:
+            return
+        if self.opened:
+            self.close_shelf()
+            return
+        self.summoned, self.visited = True, False
+        self.open_shelf()
+        # Out of the way until the pointer comes.
+        self._pass_clicks(True)
+        if not self.offscreen:
+            winapi.bring_to_front(self.hwnd, topmost=True)
+
     def open_shelf(self) -> None:
         self.opened, self.landed = True, False
         self.on_since = self.off_since = None
@@ -562,7 +610,9 @@ class Island(QWidget):
         self.sync()
 
     def close_shelf(self) -> None:
-        self.opened = False
+        self.opened = self.summoned = False
+        if not self.arming:
+            self.coming = self.over = False
         self.on_since = self.off_since = None
         self._pass_clicks(True)
         self.sync()
@@ -589,7 +639,7 @@ class Island(QWidget):
         if not self.opened:
             return ""
         p = QPointF(window_pos.x() / self._s, window_pos.y() / self._s) - self.body().topLeft()
-        if self.clear_rect().contains(p):
+        if self.shelf.items and self.clear_rect().contains(p):
             return "clear"
         if p.y() >= ROW_TOP and ROW_X - 2 <= p.x() <= SIZES["open"][0] - ROW_X + 2:
             items = self.shelf.items
@@ -701,6 +751,9 @@ class Island(QWidget):
             # pixels that are fully see-through.
             w, h = CATCH[0] * self._s, CATCH[1] * self._s
             p.fillRect(QRectF((self.width() - w) / 2, 0, w, h), QColor(0, 0, 0, 1))
+        elif self.summoned:             # the same, for the gap above it
+            b, s = self.body(), self._s
+            p.fillRect(QRectF(b.x() * s, 0, b.width() * s, b.bottom() * s), QColor(0, 0, 0, 1))
         img = self.render_at(self.now())
         if img is not None:
             p.drawImage(0, 0, img)
@@ -837,12 +890,20 @@ class Island(QWidget):
         items = self.shelf.items
         ring = QRectF(9, 9, 26, 26)
         self._ring(p, ring, ACCENT)
-        self._count(p, ring)
+        if self.coming or not items:
+            self._tray_arrow(p, ring)
+        else:
+            self._count(p, ring)
         clear = self.clear_rect()
         missing = sum(1 for i in items if self.shelf.is_missing(i.id))
         n = len(items)
         sub = f"{n} item{'' if n == 1 else 's'} · "
-        if missing:
+        if self.coming:
+            what = shelf_mod.describe(self.offer) if self.offer else ""
+            sub = "Drop to keep" + (f" · {what}" if what else "")
+        elif not n:
+            sub = "Nothing on it yet"
+        elif missing:
             sub += ("one has" if missing == 1 else f"{missing} have") + " gone missing"
         elif any(self.shelf.copying(i.id) is not None for i in items):
             sub += "copying, leave the drive in"
@@ -855,6 +916,9 @@ class Island(QWidget):
         self._line(p, QRectF(45, 8, room, 15), "Shelf", _px_font(13, QFont.DemiBold), WHITE,
                    Qt.AlignLeft)
         self._line(p, QRectF(45, 23, room, 13), sub, _px_font(11), SOFT, Qt.AlignLeft)
+        if not items:
+            self._paint_empty(p, QRectF(ROW_X, TILE_Y - 4, w - 2 * ROW_X, h - TILE_Y - 10))
+            return
         lit = self.hover == "clear"
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 62 if lit else 41))
@@ -889,6 +953,15 @@ class Island(QWidget):
             if self.hover in ("x:" + item.id, "tile:" + item.id):
                 self._x_button(p, self.x_rect(i), self.hover[0] == "x")
         p.restore()
+
+    def _paint_empty(self, p, r: QRectF) -> None:
+        """Opened with nothing on it: where to drop something."""
+        pen = QPen(ACCENT if self.coming else QColor(255, 255, 255, 62), 1.5)
+        pen.setDashPattern([4, 3.5])
+        p.setPen(pen)
+        p.setBrush(QColor(255, 214, 10, 22) if self.coming else Qt.NoBrush)
+        p.drawRoundedRect(r, 18, 18)
+        self._line(p, r, "Drop files here to keep them handy", _px_font(12), SOFT)
 
     @staticmethod
     def _about(p, centre: QPointF, size: float, opacity: float, draw) -> None:
