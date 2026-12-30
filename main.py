@@ -85,6 +85,8 @@ def selftest() -> int:
     from widgets.core.glass import GlassBackdrop
 
     app = QApplication.instance() or QApplication(sys.argv)
+    from widgets.core import tidy
+    tidy.keep_to_this_thread(app)
     load_builtin_tiles()
     out = os.path.join(_write_dir(), "_selftest")
     os.makedirs(out, exist_ok=True)
@@ -207,6 +209,7 @@ def selftest() -> int:
     _check_timer(pal_mod.build("dark", "blue"))
     _check_headlines(pal_mod.build("dark", "blue"))
     _check_due_soon(pal_mod.build("dark", "blue"))
+    _check_tidy()
     _check_show_desktop()
     _check_drag_watch()
     _check_shelf_store()
@@ -4695,6 +4698,36 @@ def _check_shelf_wiring() -> None:
           "most, and a broken one never takes the board with it")
 
 
+def _check_tidy() -> None:
+    """Garbage is collected on this thread and no other: a widget freed on a
+    background thread crashes Qt, some time later and without a word."""
+    import gc
+    import threading
+    import weakref
+
+    from widgets.core import tidy
+
+    assert not gc.isenabled(), "Python collects on whatever thread it likes"
+    where = []
+
+    class Loop:
+        def __init__(self) -> None:
+            self.me = self
+
+    gone = [weakref.finalize(Loop(), lambda: where.append(threading.current_thread()))
+            for _ in range(3)]
+    keep = []
+    busy = threading.Thread(target=lambda: keep.extend([] for _ in range(50_000)))
+    busy.start()
+    busy.join()
+    assert not where, "another thread collected"
+    assert tidy.tidy() >= 0, "nothing was due after fifty thousand new objects"
+    gc.collect()
+    assert where == [threading.main_thread()] * 3 and not any(g.alive for g in gone)
+    assert tidy.tidy() == -1, "it collects when nothing is due"
+    print("  tidying: garbage is collected on the interface's thread alone, when it's due")
+
+
 def _check_show_desktop() -> None:
     """Win+D lifts the desktop over every window; parked cards stay in front.
 
@@ -7469,7 +7502,7 @@ def run(open_window: bool = True, shelf=None) -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from widgets.core import startup, store, winapi
+    from widgets.core import startup, store, tidy, winapi
     from widgets.core.board import Board, load_builtin_tiles
     from widgets.tray import WidgetTray
 
@@ -7477,6 +7510,7 @@ def run(open_window: bool = True, shelf=None) -> int:
     store.log_uncaught()                # a failing handler is written down, not lost
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    tidy.keep_to_this_thread(app)       # before any other thread is started
     app.setApplicationName("PC Widgets")
     from widgets.version import VERSION
     app.setApplicationVersion(VERSION)
