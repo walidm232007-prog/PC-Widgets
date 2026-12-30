@@ -207,6 +207,7 @@ def selftest() -> int:
     _check_timer(pal_mod.build("dark", "blue"))
     _check_headlines(pal_mod.build("dark", "blue"))
     _check_due_soon(pal_mod.build("dark", "blue"))
+    _check_show_desktop()
     _check_drag_watch()
     _check_shelf_store()
     _check_shelf_travel()
@@ -4692,6 +4693,101 @@ def _check_shelf_wiring() -> None:
             os.environ["PCWIDGETS_NO_SHELF"] = guard
     print("  shelf switch: on by default, Settings and the tray agree, one island at "
           "most, and a broken one never takes the board with it")
+
+
+def _check_show_desktop() -> None:
+    """Win+D lifts the desktop over every window; parked cards stay in front.
+
+    Real windows, so it is Windows' own idea of the order that is tested, but
+    ones nobody sees: hidden windows have a place in it too. This check says
+    which of them stands for the desktop and which for somebody's app, and
+    everything else on the PC counts for nothing.
+    """
+    import types
+    from unittest.mock import patch
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QWidget
+
+    from widgets.core import board as board_mod
+    from widgets.core import deskorder as desk
+    from widgets.core import winapi
+
+    keep = []
+
+    def window():
+        w = QWidget(None, Qt.Tool | Qt.FramelessWindowHint)
+        keep.append(w)
+        return int(w.winId())
+
+    desktop, browser, notes, *cards = (window() for _ in range(6))
+    every = (desktop, browser, notes, *cards)
+    part = {desktop: desk.DESKTOP, browser: desk.WINDOW, notes: desk.WINDOW}
+    names = {desktop: "D", browser: "b", notes: "n", **{c: "c" for c in cards}}
+
+    def order() -> str:
+        """Front to back: D the desktop, b and n the apps, c a card."""
+        return "".join(names.get(h, "") for h in desk.windows())
+
+    def stack(text: str, top: str = "") -> None:
+        """Put them in an order, those in ``top`` always-on-top."""
+        spare = list(cards)
+        for letter in text:
+            h = spare.pop() if letter == "c" else {v: k for k, v in names.items()}[letter]
+            winapi.send_to_bottom(h)
+        for letter in top:
+            winapi.bring_to_front({v: k for k, v in names.items()}[letter], topmost=True)
+
+    try:
+        with patch.object(desk, "kind", lambda h: part.get(int(h), desk.NOTHING)):
+            def settled(text, top="", **kw):
+                stack(text, top)
+                desk.settle(cards, **kw)
+                return order()
+
+            assert settled("bncccD") == "bncccD"
+            # Win+D, pressed with the apps in front, and back again.
+            assert settled("Dbnccc") == "cccDbn", order()
+            assert not any(desk.topmost(c) for c in cards), "over the taskbar for no reason"
+            assert settled("bcccnD") == "bncccD", "left over a window it was behind"
+            assert settled("cccbnD") == "bncccD", order()
+            # An app opened while the desktop is up: under it, over the desktop.
+            assert settled("bDnccc") == "bcccDn", order()
+            assert settled("cccbDn") == "bcccDn", order()
+            # A desktop that is itself always on top, and one that comes down.
+            assert settled("bnccc", "D") == "cccDbn", order()
+            winapi.send_to_bottom(desktop)
+            desk.settle(cards)
+            assert order() == "bncccD" and not any(desk.topmost(c) for c in cards), order()
+            # Floating cards may lie over windows, but not behind the desktop.
+            assert settled("cbccnD", floating=True) == "cbccnD"
+            assert settled("Dbnccc", floating=True) == "cccDbn", order()
+            # One that has only just been made, with the desktop up.
+            stack("Dbnccc")
+            state = types.SimpleNamespace(state=types.SimpleNamespace(layer="desktop"), peeked=False)
+            board_mod.Board._layer_one(state, types.SimpleNamespace(winId=lambda: cards[0]))
+            assert order() == "cDbncc", order()
+            # Nothing found to stand on: at the back, as ever.
+            part[desktop] = desk.NOTHING
+            stack("cccbn")
+            desk.settle(cards)
+            assert order() == "Dbnccc", order()
+
+        # It looks properly when the window in front changes, and rarely else.
+        front = [1]
+        with patch.object(desk, "foreground", lambda: front[0]):
+            watch = desk.Watch()
+            for _ in range(20):
+                watch.due()
+            assert sum(watch.due() for _ in range(60)) == 60 // watch.EVERY
+            front[0] = 2
+            assert [watch.due() for _ in range(watch.AFTER + 2)] == [True] * watch.AFTER + [False] * 2
+        assert order() and len(every) == 6
+    finally:
+        for w in keep:
+            w.deleteLater()
+    print("  show desktop: Win+D leaves parked and floating cards in front of the desktop, they go "
+          "back behind the windows after it, and it costs a look only when the window in front changes")
 
 
 def _check_shelf_summons() -> None:

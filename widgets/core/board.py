@@ -27,12 +27,14 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, Type
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 
-from . import card, displays, winapi
+from . import card, deskorder, displays, winapi
 from .card import MARGIN, RADIUS, WidgetCard, card_size
 from .displays import Anchor, Display
 from .glass import FROSTS, GlassBackdrop
 from .palette import Palette, build as build_palette
 from .store import BoardState, Placement, Preset, report, save   # noqa: F401 (BoardState: fields())
+
+PARK_MS = 100           # how often the parked cards' place is thought about
 
 # --------------------------------------------------------------------------- #
 #  Registry
@@ -156,9 +158,11 @@ class Board(QObject):
         if live:
             self._live_timer.start(3_000)
 
-        # In desktop mode another window can end up drawn over a widget when
-        # focus changes; a slow re-assert keeps them parked without polling
-        # hard enough to matter.
+        # In desktop mode a widget can end up drawn over another window when
+        # focus changes, and Win+D lifts the desktop over all of them. Looking
+        # often, but only properly when the window in front has changed, keeps
+        # them where they belong without costing enough to matter.
+        self._desk_watch = deskorder.Watch()
         self._park = QTimer(self)
         self._park.timeout.connect(self._reassert_layer)
 
@@ -197,8 +201,8 @@ class Board(QObject):
         self._remember_displays()
         self.apply_layer()
         self._glass_where()
-        if self.state.layer == "desktop":
-            self._park.start(1500)
+        if self.state.layer != "top":
+            self._park.start(PARK_MS)
 
         # Write the config so a first run leaves an editable board.json behind -
         # but only if the board actually came up. Persisting a board that failed
@@ -1132,7 +1136,7 @@ class Board(QObject):
         self.state.layer = layer
         self.peeked = False
         self.apply_layer()
-        self._park.start(1500) if layer == "desktop" else self._park.stop()
+        self._park.start(PARK_MS) if layer != "top" else self._park.stop()
         self.persist()
         self.prefs_changed.emit()
 
@@ -1143,6 +1147,7 @@ class Board(QObject):
         elif self.state.layer == "desktop":
             winapi.bring_to_front(hwnd, topmost=False)
             winapi.send_to_bottom(hwnd)
+            deskorder.settle([hwnd])        # the desktop may be up at the moment
         else:
             winapi.bring_to_front(hwnd, topmost=False)
 
@@ -1152,10 +1157,11 @@ class Board(QObject):
                 self._layer_one(c)
 
     def _reassert_layer(self) -> None:
-        if self.state.layer == "desktop" and not self.peeked:
-            for c in self.cards:
-                if c not in self._spotlit:
-                    winapi.send_to_bottom(int(c.winId()))
+        if self.state.layer == "top" or self.peeked or not self._desk_watch.due():
+            return
+        deskorder.settle([int(c.winId()) for c in self.cards
+                          if c not in self._spotlit and c.isVisible()],
+                         floating=self.state.layer == "normal")
 
     def toggle_peek(self) -> None:
         """Summon the board over everything, or send it back down."""
