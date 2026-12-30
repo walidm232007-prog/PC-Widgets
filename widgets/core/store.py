@@ -116,6 +116,7 @@ class BoardState:
     dock_neon_strength: int = 50    # 25 subtle, 50 medium, 75 bright, 100 intense
     dock_bars: str = "default"      # default (the accent) | neon (the outline's colours and motion)
     shelf_enabled: bool = True      # the island at the top that keeps dropped files (SHELF.md)
+    shelf_send_to: bool = False     # "Shelf" was put in Explorer's Send to menu, once
     # "pending" only on a fresh install - no layout anywhere yet - until the
     # first-run setup finishes or is skipped. The default is "done" so a layout
     # saved before this field existed loads as done: people updating the app

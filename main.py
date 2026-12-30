@@ -5,6 +5,7 @@ PC Widgets - iPhone/Mac-style widgets for the Windows desktop.
     python main.py --background  show the board only (how Windows starts it)
     python main.py --selftest    render every widget offscreen to _selftest/*.png
     python main.py --reset       forget the layout
+    python main.py --shelf FILE  put files on the Shelf (Explorer's Send to menu)
 
 Launching it while it is already running opens the running copy's window
 rather than starting a second board.
@@ -197,6 +198,7 @@ def selftest() -> int:
     _check_shelf_travel()
     _check_thumbs()
     _check_shelf_wiring()
+    _check_shelf_summons()
     _check_island()
     _check_crop()
     _check_app_window()
@@ -4655,6 +4657,131 @@ def _check_shelf_wiring() -> None:
           "most, and a broken one never takes the board with it")
 
 
+def _check_shelf_summons() -> None:
+    """Explorer's Send to and Ctrl+Alt+S.
+
+    The files go from one process to another here as they do in use, to a window
+    of this check's own rather than the running board's. The Send to folder is a
+    made-up one, and no hotkey is really taken.
+    """
+    import subprocess
+    import time
+    import types
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
+
+    from widgets import tray as tray_mod
+    from widgets.core import startup, store, winapi
+
+    app = QApplication.instance()
+    here = os.path.dirname(os.path.abspath(__file__))
+    real_tray = tray_mod._tray
+    title = f"PC Widgets check {os.getpid()}"
+    sent = ["C:\\Some folder\\caf\u00e9 \u65e5\u672c \U0001f4f7.jpg", "--reset", "D:\\"]
+    window = QWidget()
+    window.setWindowTitle(title)
+    window.winId()
+    got = []
+    listen = tray_mod._HotkeyFilter(1, lambda: None)
+    listen.on_paths = got.append
+    app.installNativeEventFilter(listen)
+    code = ("import sys, main; from widgets.core import winapi; "
+            "sys.exit(0 if main._to_shelf(sys.argv[2:], sys.argv[1], 1) else 1)")
+    try:
+        for paths in (sent, []):
+            other = subprocess.Popen([sys.executable, "-c", code, title, *paths], cwd=here,
+                                     creationflags=0x08000000)
+            end = time.monotonic() + 30
+            while other.poll() is None and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.01)
+            app.processEvents()
+            assert other.poll() == 0, "the running copy never answered"
+        assert got == [sent, []], got
+        assert not winapi.send_paths(title, ["x" * winapi.DATA_LIMIT]), "no end to what it takes"
+        assert not winapi.send_paths(title + " that isn't there", sent)
+    finally:
+        app.removeNativeEventFilter(listen)
+        window.deleteLater()
+
+    # The command line: everything after --shelf is a path.
+    ran = []
+    with patch.object(sys, "argv", ["main.py", "--shelf", sent[0], "--reset"]), \
+            patch.dict(globals(), {"_already_running": lambda: False,
+                                   "run": lambda **kw: ran.append(kw) or 0}):
+        assert main() == 0
+    assert ran == [{"open_window": False, "shelf": [sent[0], os.path.abspath("--reset")]}], ran
+
+    with _sandboxed_layout() as box:
+        folder = os.path.join(box, "Microsoft", "Windows", "SendTo")
+        link = startup.send_to_link()
+        assert os.path.dirname(link) == folder
+        yes, no = (lambda: True), (lambda: False)
+        assert not startup.sync_send_to(yes, False), "made a Send to folder there wasn't"
+        os.makedirs(folder)
+        assert startup.sync_send_to(yes, False) and startup._send_to_state() == "ours", (
+            "Shelf isn't in Send to")
+        stamp = os.stat(link).st_mtime_ns
+        assert startup.sync_send_to(yes, True) and os.stat(link).st_mtime_ns == stamp
+        assert not startup.sync_send_to(no, True) and not os.path.exists(link)
+        assert not startup.sync_send_to(yes, True) and not os.path.exists(link), (
+            "put back what somebody deleted")
+        with open(link, "wb") as fh:
+            fh.write(b"somebody else's Shelf")
+        for want in (yes, no):
+            assert not startup.sync_send_to(want, False)
+        with open(link, "rb") as fh:
+            assert fh.read() == b"somebody else's Shelf", "touched a shortcut that isn't ours"
+        with open(link, "wb") as fh:            # ours, of a copy that has moved
+            fh.write(startup.SHELF.encode("utf-16-le"))
+        with patch.object(startup, "_make_shortcut", lambda path, args: args.endswith(startup.SHELF)):
+            assert startup.sync_send_to(yes, True), "an old copy's shortcut was left"
+
+        # The hotkey: ours only while the Shelf is on, and never a letter.
+        keys, does = set(), []
+        island = types.SimpleNamespace(summon=lambda: does.append("open"), shutdown=lambda: None,
+                                       receive=lambda p: does.append(p) or p != ["gone"])
+        with patch.object(QSystemTrayIcon, "show"), \
+                patch.object(QSystemTrayIcon, "showMessage", lambda *a: does.append(a[-3])), \
+                patch.object(winapi, "register_hotkey", lambda _h, i, _m, _v: not keys.add(i)), \
+                patch.object(winapi, "unregister_hotkey", lambda _h, i: keys.discard(i)), \
+                patch.object(winapi, "CONTROL_TITLE", title), \
+                patch.object(winapi, "altgr_types", lambda _vk: False):
+            board = _quiet_board([])
+            tray = tray_mod.WidgetTray(board, app)
+            try:
+                tray.install_hotkey(7, 0, 0)
+                assert keys == {7}, "took Ctrl+Alt+S with no Shelf to open"
+                board.island = island
+                board.prefs_changed.emit()
+                assert keys == {7, 8}
+                tray._hk_filter.more[8]()
+                for paths in (["a"], [], ["gone"]):
+                    tray.take_paths(paths)
+                assert does == ["open", ["a"], "open", ["gone"],
+                                "The Shelf couldn't find what was sent."], does
+                board.set_shelf(False)
+                assert keys == {7}, "kept Ctrl+Alt+S with the Shelf off"
+                tray.take_paths(["a"])
+                assert "Turn it on" in does[-1]
+                with patch.object(winapi, "altgr_types", lambda _vk: True):
+                    board.state.shelf_enabled, board.island = True, island
+                    board.prefs_changed.emit()
+                    assert keys == {7}, "took a key that types a letter"
+            finally:
+                tray.remove_hotkey()
+                tray.hide()
+                tray.deleteLater()
+                _close_test_board(board)
+                tray_mod._tray = real_tray
+        assert not keys
+    assert winapi.typed(0x53, (), None) and not winapi.typed(0x53, (0x11,), None)
+    assert store.BoardState().shelf_send_to is False
+    print("  shelf summons: Send to hands its files to the running copy, its shortcut is put "
+          "there once and only ours is touched, and Ctrl+Alt+S is ours while the Shelf is on")
+
+
 def _check_island() -> None:
     """The Shelf's island: caught, dropped, opened, dragged out and hidden.
 
@@ -4973,6 +5100,62 @@ def _check_island() -> None:
         isl._show()
         assert not isl.isVisible()
         assert all(os.path.exists(f) for f in files), "the Shelf deleted a file"
+
+        # Ctrl+Alt+S: open with nothing on it, waiting for the pointer, out of
+        # everybody's way until it comes.
+        isl.summon()
+        assert isl.opened and isl.mode == "open" and isl._through
+        rest(280, 700, 3)
+        assert isl.opened, "it closed before the pointer got there"
+        assert isl.part_at(spot(isl.clear_rect())) == "", "Clear, with nothing to clear"
+        shot()
+        # A drag takes the straight way on to it, without touching the edge.
+        for point in (at(280, 700), at(280, 120)):
+            isl.watch.step(True, QPoint(*point))
+            isl.pointer(True, QPoint(*point))
+        assert not isl._through and not isl.arming
+        one = carry([files[3]])
+        assert target.call("DragEnter", one, 1, *at(280, 120), allowed=everything)[1] == oledrop.COPY
+        assert isl.mode == "open" and isl.coming, "it shrank from under the file"
+        shot()
+        target.call("DragLeave")
+        assert not isl.coming and isl.opened and not isl._grace.isActive()
+        target.call("DragEnter", one, 1, *at(280, 120), allowed=everything)
+        # On up against the edge: still the same open Shelf.
+        isl.watch.step(True, QPoint(*at(280, 0)))
+        assert isl.mode == "open" and isl.coming and not isl._nothing.isActive()
+        isl.pointer(True, QPoint(*at(280, 1)))
+        assert not isl._through, "the gap above it let the file fall through"
+        assert target.call("Drop", one, 0, *at(280, 120), allowed=everything) == (0, oledrop.COPY)
+        let_go()
+        assert isl.mode == "open" and not isl.coming and [i.name for i in kept.items] \
+            == ["Lab report.pdf"], "the drop didn't show in the open Shelf"
+        assert target.call("DragEnter", carry(url="https://example.com/"), 1, *at(280, 120),
+                           allowed=everything)[1] == oledrop.NONE
+        app.processEvents()
+        assert isl.opened, "something that isn't a file closed it"
+        rest(280, 400, 0.5)
+        assert not isl.opened and not isl.summoned and isl.mode == "pill"
+        # Again closes it; and it never comes up over a full-screen app.
+        isl.summon()
+        isl.summon()
+        assert not isl.opened and isl.mode == "pill"
+        isl.set_away(True)
+        isl.summon()
+        assert not isl.opened and isl.mode == "hidden"
+        isl.set_away(False)
+        # Closed again, a drag has to touch the edge as before.
+        assert target.call("DragEnter", one, 1, *at(280, 30), allowed=everything)[1] == oledrop.NONE
+
+        # Send to: said by the island, or shown in the open Shelf.
+        assert isl.receive(files[:2]) and isl.mode == "landed"
+        assert (isl.drop_title, isl.drop_sub) == ("2 photos", "On the Shelf · 3 items")
+        assert not isl.receive([os.path.join(box, "never was.txt")])
+        isl._landing_over()
+        isl.summon()
+        assert isl.receive([files[4]]) and isl.mode == "open" and kept.items[0].name == "Notes.txt"
+        isl.close_shelf()
+        kept.clear()
         assert target.failures == 0, "a drop handler raised"
 
         # Each state in turn, at 100% and doubled for looking at closely.
@@ -6719,7 +6902,7 @@ def _contact_sheet(out: str, made) -> None:
 # --------------------------------------------------------------------------- #
 #  Normal launch
 # --------------------------------------------------------------------------- #
-def run(open_window: bool = True) -> int:
+def run(open_window: bool = True, shelf=None) -> int:
     import threading
 
     from PySide6.QtCore import QTimer
@@ -6753,15 +6936,57 @@ def run(open_window: bool = True) -> int:
     app.aboutToQuit.connect(board.persist)
     if open_window:
         QTimer.singleShot(0, tray.show_window)
+    if shelf is not None:               # started by Send to
+        QTimer.singleShot(0, lambda: tray.take_paths(shelf))
 
     # A Startup shortcut made before the app had a window would open it at
     # every boot. Checking costs a file read; fixing it, once, is a PowerShell
     # call - so off the GUI thread.
     threading.Thread(target=startup.refresh_startup_link, daemon=True).start()
+    _keep_send_to(board)
 
     print(f"{len(board.cards)} widgets on the board. "
           f"Ctrl+Alt+W brings them to the front. Tray icon to open the app.")
     return app.exec()
+
+
+def _keep_send_to(board) -> None:
+    """"Shelf" in Explorer's Send to menu for as long as the Shelf is on."""
+    import threading
+
+    from widgets.core import startup
+    state = board.state
+    last = [None]
+
+    def look() -> None:
+        on = state.shelf_enabled
+        if on == last[0]:
+            return
+        # Switched on by hand it's put there again; at a start, only if it
+        # never was, so that deleting it is the end of it.
+        made = state.shelf_send_to and last[0] is None
+        last[0] = on
+
+        def work() -> None:
+            if startup.sync_send_to(lambda: state.shelf_enabled, made):
+                state.shelf_send_to = True          # saved with the next change
+        threading.Thread(target=work, daemon=True).start()
+
+    board.prefs_changed.connect(look)
+    look()
+
+
+def _to_shelf(paths, title: str = "", tries: int = 20) -> bool:
+    """Hand files to the copy that is already running. It may still be starting."""
+    import time
+
+    from widgets.core import winapi
+    for i in range(tries):
+        if i:
+            time.sleep(0.3)
+        if winapi.send_paths(title or winapi.CONTROL_TITLE, paths):
+            return True
+    return False
 
 
 def _knock() -> bool:
@@ -6782,6 +7007,16 @@ def _knock() -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--shelf":
+        # Everything after it is a path, whatever it looks like.
+        sent = [os.path.abspath(p) for p in sys.argv[2:]]
+        if not _already_running():
+            return run(open_window=False, shelf=sent)
+        if _to_shelf(sent):
+            return 0
+        from widgets.core import store
+        store.report("Send to: PC Widgets is running but didn't take the files")
+        return 1
     args = set(sys.argv[1:])
     if "--selftest" in args:
         return selftest()

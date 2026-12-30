@@ -79,6 +79,11 @@ WM_HOTKEY = 0x0312
 # registered message.
 CONTROL_TITLE = "PC Widgets control"
 SHOW_MESSAGE = "PCWidgets.ShowWindow"
+# And how one started by "Send to" hands over what was sent: WM_COPYDATA, which
+# Windows copies from one process to the other, marked with this number.
+WM_COPYDATA = 0x004A
+SHELF_DATA = 0x50435753
+DATA_LIMIT = 1 << 20
 
 if hasattr(user32, "SetWindowLongPtrW"):
     _get_style, _set_style = user32.GetWindowLongPtrW, user32.SetWindowLongPtrW
@@ -540,6 +545,46 @@ def signal_window(title: str, message: int) -> bool:
         return False
 
 
+class COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [("dwData", ctypes.c_size_t), ("cbData", wt.DWORD), ("lpData", ctypes.c_void_p)]
+
+
+def send_paths(title: str, paths) -> bool:
+    """Hand file paths to another process's window, found by its title. True
+    once it says it has them; it answers at once and reads them after."""
+    try:
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+        # Joined with the one character no path can hold.
+        blob = "\0".join(paths).encode("utf-16-le", "surrogatepass")
+        if len(blob) > DATA_LIMIT:
+            return False
+        buf = ctypes.create_string_buffer(blob, len(blob) + 2)
+        data = COPYDATASTRUCT(SHELF_DATA, len(blob), ctypes.addressof(buf))
+        send = ctypes.WinDLL("user32").SendMessageTimeoutW
+        send.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p, wt.UINT, wt.UINT,
+                         ctypes.POINTER(ctypes.c_size_t)]
+        send.restype = ctypes.c_ssize_t
+        answer = ctypes.c_size_t(0)
+        return bool(send(hwnd, WM_COPYDATA, 0, ctypes.byref(data), 0x0002, 5000,
+                         ctypes.byref(answer)) and answer.value == 1)
+    except Exception:
+        return False
+
+
+def received_paths(lparam: int):
+    """The paths in a WM_COPYDATA, or None if it isn't one of ours. Any program
+    may send one, so nothing about it is taken on trust."""
+    data = ctypes.cast(ctypes.c_void_p(lparam), ctypes.POINTER(COPYDATASTRUCT)).contents
+    if data.dwData != SHELF_DATA or data.cbData > DATA_LIMIT or data.cbData % 2:
+        return None
+    if not data.cbData:
+        return []
+    raw = ctypes.string_at(data.lpData, data.cbData)
+    return [p for p in raw.decode("utf-16-le", "surrogatepass").split("\0") if p]
+
+
 def is_minimised(hwnd: int) -> bool:
     try:
         return bool(user32.IsIconic(wt.HWND(hwnd)))
@@ -659,6 +704,37 @@ def register_hotkey(hwnd: int, hotkey_id: int, mods: int, vk: int) -> bool:
     try:
         return bool(user32.RegisterHotKey(wt.HWND(hwnd), hotkey_id,
                                           mods | MOD_NOREPEAT, vk))
+    except Exception:
+        return False
+
+
+def typed(vk: int, held, layout) -> bool:
+    """Does a key type something on a keyboard layout with these keys held?"""
+    call = ctypes.WinDLL("user32")
+    call.MapVirtualKeyExW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p]
+    call.ToUnicodeEx.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.LPWSTR, ctypes.c_int,
+                                 wt.UINT, ctypes.c_void_p]
+    keys = (ctypes.c_ubyte * 256)()
+    for k in held:
+        keys[k] = 0x80
+    buf = ctypes.create_unicode_buffer(9)
+    # 4: don't disturb what the person is typing.
+    n = call.ToUnicodeEx(vk, call.MapVirtualKeyExW(vk, 0, layout), keys, buf, 8, 4, layout)
+    return n < 0 or (n > 0 and buf[0] >= " ")       # below 0 is an accent waiting
+
+
+def altgr_types(vk: int) -> bool:
+    """Does Ctrl+Alt and this key type a letter on a keyboard in use here?
+
+    AltGr *is* Ctrl+Alt to Windows, so a hotkey on it would swallow the letter:
+    AltGr+S is \u015b in Polish and \u00df on the US International layout.
+    """
+    try:
+        call = ctypes.WinDLL("user32")
+        n = call.GetKeyboardLayoutList(0, None)
+        layouts = (ctypes.c_void_p * max(1, n))()
+        n = call.GetKeyboardLayoutList(n, layouts)
+        return any(typed(vk, (0x11, 0x12, 0xA2, 0xA5), h) for h in layouts[:n])
     except Exception:
         return False
 

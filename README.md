@@ -902,6 +902,34 @@ behind all six cards of a typical board, an update costs about 170 ms of CPU,
 including the six cards bending again and fading. Every 6 s, that's about 3%
 of one core.
 
+## Shelf
+
+A place to put files down for a moment. Drag one to the top edge of the main
+display and a small black island comes down to take it; drag it back out
+wherever you need it. The files stay where they are: the Shelf remembers them,
+and copies only what wouldn't last, such as a picture from a web page, a file in
+a temp folder, or one on a USB stick (up to 4 GB; the island says when the stick
+can go).
+
+- **Open it** by resting the pointer on the island, or with **Ctrl+Alt+S** from
+  anywhere, even while you're dragging a file. Opened with the keys it waits for
+  the pointer to come and go again, and takes files dropped anywhere on it. The
+  same keys close it.
+- **Send to it** from File Explorer: right-click, **Send to › Shelf** (on
+  Windows 11, under **Show more options**). If PC Widgets isn't running, that
+  starts it.
+- **Take something out** by dragging it, as you would from Explorer: within a
+  drive it moves, and leaves the Shelf; to another drive or a web page it's
+  copied, and stays. The **×** on a tile and **Clear** only take things off the
+  Shelf. They never delete your files.
+
+It hides while a full-screen app is in front, and keeps what it holds over a
+restart. **Settings › Shelf** or the tray menu turns it off, which also takes it
+out of Send to and frees the keys. If you delete it from Send to yourself, it
+stays deleted until you turn the Shelf off and on. On a keyboard where Ctrl+Alt+S
+types a letter, as in Polish, the keys are left alone. [SHELF.md](SHELF.md) has
+the design.
+
 ## Layers
 
 Phone and Mac widgets sit *on* the desktop, below your work — which is right
