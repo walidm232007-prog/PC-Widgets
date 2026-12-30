@@ -949,6 +949,11 @@ Widgets never take focus (`WS_EX_NOACTIVATE`), never appear in the taskbar or
 Alt-Tab (`WS_EX_TOOLWINDOW`), and a slow timer re-asserts the parked layer so a
 focus change can't leave one stranded on top of your work.
 
+**Win+D** leaves the widgets on show. It works by lifting the desktop in front of
+every window, so a card at the very back would vanish behind the wallpaper;
+parked cards are kept directly in front of the desktop instead, wherever Windows
+has put it (`widgets/core/deskorder.py`).
+
 ## Data sources
 
 Everything comes from the OS or from a keyless API, so nothing needs installing
