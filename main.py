@@ -4702,6 +4702,7 @@ def _check_shelf_summons() -> None:
     made-up one, and no hotkey is really taken.
     """
     import subprocess
+    import threading
     import time
     import types
     from unittest.mock import patch
@@ -4726,15 +4727,27 @@ def _check_shelf_summons() -> None:
     code = ("import sys, main; from widgets.core import winapi; "
             "sys.exit(0 if main._to_shelf(sys.argv[2:], sys.argv[1], 1) else 1)")
     try:
+        # The installed exe has no Python to run a line of code with, so there
+        # another thread does the sending; from a checkout it's a real process.
         for paths in (sent, []):
-            other = subprocess.Popen([sys.executable, "-c", code, title, *paths], cwd=here,
-                                     creationflags=0x08000000)
-            end = time.monotonic() + 30
-            while other.poll() is None and time.monotonic() < end:
+            took = []
+
+            def hand_over(paths=paths) -> None:
+                if getattr(sys, "frozen", False):
+                    took.append(_to_shelf(paths, title, 1))
+                else:
+                    took.append(subprocess.run([sys.executable, "-c", code, title, *paths],
+                                               cwd=here, timeout=30,
+                                               creationflags=0x08000000).returncode == 0)
+
+            sender = threading.Thread(target=hand_over, daemon=True)
+            sender.start()
+            end = time.monotonic() + 35
+            while sender.is_alive() and time.monotonic() < end:
                 app.processEvents()
                 time.sleep(0.01)
             app.processEvents()
-            assert other.poll() == 0, "the running copy never answered"
+            assert took == [True], "the running copy never answered"
         assert got == [sent, []], got
         assert not winapi.send_paths(title, ["x" * winapi.DATA_LIMIT]), "no end to what it takes"
         assert not winapi.send_paths(title + " that isn't there", sent)
