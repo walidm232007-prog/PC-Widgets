@@ -50,6 +50,7 @@ from typing import Callable, Optional, Tuple
 from PySide6.QtCore import QObject, Signal
 
 from . import net, paths, signature
+from .. import releases
 from ..version import HOMEPAGE, VERSION
 
 # "owner/name" of the repository the releases come from: the app's homepage.
@@ -259,6 +260,23 @@ class Updater(QObject):
 
     def tipped(self) -> None:
         self._state["tipped"] = self.version
+        self._write_state()
+
+    # -- what's new --------------------------------------------------------- #
+    def news(self, fresh: bool = False) -> list:
+        """The releases this copy hasn't told anyone about yet, newest first
+        (widgets/releases.py). None on a fresh install, where nothing is an
+        update. However the new version got here - by itself, or by running
+        its installer - it's told once."""
+        if not self.enabled:
+            return []
+        if fresh:
+            self.news_told()
+            return []
+        return releases.between(str(self._state.get("told") or releases.BEFORE), self.current)
+
+    def news_told(self) -> None:
+        self._state["told"] = self.current
         self._write_state()
 
     # -- what's kept between runs ------------------------------------------ #

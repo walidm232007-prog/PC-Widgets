@@ -179,6 +179,7 @@ def selftest() -> int:
     _check_setup_steps()
     _check_button_shades()
     _check_updater()
+    _check_whats_new()
     _check_update_install()
     _check_update_ui()
     _check_ticks(pal_mod.build("dark", "blue"))
@@ -7412,6 +7413,106 @@ def _check_update_ui() -> None:
           "_selftest/_app_updates_*.png")
 
 
+def _check_whats_new() -> None:
+    """What's new: this version has something to say, an update says it once -
+    with what the versions it skipped brought - and a fresh install, a checkout
+    and a restart say nothing. Every picture draws. Renders go to
+    _selftest/_whatsnew_*.png."""
+    import tempfile
+    import types
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from widgets import releases, tray as tray_mod
+    from widgets.core import store
+    from widgets.core import updater as up
+    from widgets.core.board import Board
+    from widgets.ui import theme, whatsnew
+    from widgets.version import VERSION
+
+    listed = [r.version for r in releases.RELEASES]
+    assert VERSION in listed, f"widgets/releases.py says nothing about {VERSION}"
+    assert listed == sorted(listed, key=releases.key, reverse=True) and len(set(listed)) == len(listed)
+    for r in releases.RELEASES:
+        assert r.features or r.also, f"{r.version} has nothing to say"
+        for f in r.features:
+            assert f.art in whatsnew.ART, f"no picture called {f.art}"
+            assert f.title in releases.markdown(r.version)
+    try:
+        releases.markdown("0.0.9")
+        raise AssertionError("a release with no entry got a page")
+    except KeyError:
+        pass
+    names = lambda found: [r.version for r in found]
+    assert names(releases.between("1.1.1", "1.2.1")) == ["1.2.1", "1.2.0"]
+    assert names(releases.between("1.2.0", "1.2.1")) == ["1.2.1"]
+    assert not releases.between("1.2.1", "1.2.1") and not releases.between("1.3.0", "1.2.1")
+    assert names(releases.lately("1.2.0")) == ["1.2.0"]
+
+    before = theme.current()
+    folder = tempfile.mkdtemp(prefix="pcwidgets-news-")
+    out = os.path.join(_write_dir(), "_selftest")
+    still = tray_mod.winapi.foreground_is_fullscreen
+    try:
+        def updater(where, current="1.2.1", **kw):
+            return up.Updater(enabled=kw.pop("enabled", True), threaded=False, current=current,
+                              folder=os.path.join(folder, where), **kw)
+
+        assert not updater("a", enabled=False).news(), "a checkout told about updates"
+        assert not updater("new").news(fresh=True) and not updater("new").news(), \
+            "a fresh install was told about an update"
+        assert names(updater("new", "1.3.0").news()) == names(releases.between("1.2.1", "1.3.0"))
+
+        # Through the tray, with its window kept off the screen.
+        opened = []
+        fake = types.SimpleNamespace(
+            updater=updater("b"), board=types.SimpleNamespace(state=store.BoardState()),
+            show_news=lambda found, quiet: opened.append((names(found), quiet)))
+        tray_mod.winapi.foreground_is_fullscreen = lambda: False
+        tray_mod.WidgetTray.tell_news(fake, True)
+        assert opened == [(["1.2.1", "1.2.0"], True)], opened
+        tray_mod.WidgetTray.tell_news(fake, True)
+        fake.updater = updater("b")                         # the next start
+        tray_mod.WidgetTray.tell_news(fake, True)
+        assert len(opened) == 1, "What's new opened again"
+
+        with _sandboxed_layout():
+            for mode in ("dark", "light"):
+                board = Board(store.BoardState(theme=mode))
+                for timer in (board._autosave, board._watch, board._glass_timer, board._park):
+                    timer.stop()
+                for name, since in (("full", "1.1.1"), ("fixes", "1.2.0")):
+                    w = whatsnew.WhatsNew(board, releases.between(since, "1.2.1"), "1.2.1")
+                    w.setAttribute(Qt.WA_DontShowOnScreen)
+                    w.show()
+                    QApplication.processEvents()
+                    for pic in w.pictures:
+                        pic.draw()
+                        img, well = pic._image, theme.current().well
+                        seen = {img.pixelColor(x, y).name() for x in range(20, img.width(), 23)
+                                for y in range(10, img.height(), 11)}
+                        assert len(seen) > 12, f"{pic.art} drew next to nothing"
+                    assert bool(w.pictures) == (name == "full")
+                    page = w.area.widget()
+                    assert page.height() >= page.heightForWidth(page.width()), "the text is cut off"
+                    w.grab().save(os.path.join(out, f"_whatsnew_{name}_{mode}.png"))
+                    page.grab().save(os.path.join(out, f"_whatsnew_{name}_{mode}_page.png"))
+                    told = []
+                    w.closed.connect(lambda: told.append(1))
+                    w.go.click()
+                    assert told == [1] and not w.isVisible()
+                    w.deleteLater()
+                _close_test_board(board)
+    finally:
+        tray_mod.winapi.foreground_is_fullscreen = still
+        theme.set_current(before)
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  what's new: this version has an entry; an update tells once what it and the "
+          "versions it skipped brought; a fresh install and a checkout tell nothing; every "
+          "picture draws; renders in _selftest/_whatsnew_*.png")
+
+
 def _check_persistence(pal) -> None:
     """The layout has to actually reach the disk, and keep reaching it.
 
@@ -7538,6 +7639,8 @@ def run(open_window: bool = True, shelf=None) -> int:
         schedule(tray.updater)
     if open_window:
         QTimer.singleShot(0, tray.show_window)
+    # After an update, what it brought; once the board and its glass are up.
+    QTimer.singleShot(1500, lambda: tray.tell_news(quiet=not open_window))
     if shelf is not None:               # started by Send to
         QTimer.singleShot(0, lambda: tray.take_paths(shelf))
 

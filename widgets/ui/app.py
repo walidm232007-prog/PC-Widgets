@@ -1771,6 +1771,10 @@ class SettingsPage(QWidget):
         self.version_row = setting_row("check", "#30d158", f"PC Widgets {VERSION}", "",
                                        self.update_btn)
         updates.add(self.version_row, self.INSET)
+        updates.add(setting_row("eye", "#ff9f0a", "What's new",
+                                "What the latest versions added. It opens by itself once "
+                                "after an update.",
+                                Button("Show", "secondary", slot=self._show_news)), self.INSET)
         self.updates_group = updates
         if self._updater() is not None:
             self._updater().changed.connect(self._sync_updates)
@@ -1957,6 +1961,10 @@ class SettingsPage(QWidget):
         u = self._updater()
         if u is not None:
             u.set_auto(on)
+
+    def _show_news(self) -> None:
+        if self.win.tray is not None:
+            self.win.tray.show_news()
 
     def _update_action(self) -> None:
         """Check now, or Restart to update: hand over to Setup, which reopens

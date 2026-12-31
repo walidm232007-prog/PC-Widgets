@@ -19,7 +19,8 @@ next time it starts - or straight away from **Settings › Updates › Restart t
 update**. It installs nothing that isn't signed with the release key built into
 it, and the request sends nothing about your PC. **Automatic updates** in the
 same place turns it off. Copies of 1.0.2 move to 1.1.0 by running its
-installer once, over the top. [AUTO-UPDATE.md](AUTO-UPDATE.md) has the design.
+installer once, over the top. After an update, **What's new** opens once and
+shows what it added. [AUTO-UPDATE.md](AUTO-UPDATE.md) has the design.
 
 ## From a fresh clone
 

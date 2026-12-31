@@ -11,3 +11,6 @@ permitted. Credited here anyway.
 - `storm.jpg` — Felix Mittermeier, https://unsplash.com/photos/WLGHjbC0Cq4
 - `snow.jpg` — Taylor Heery, https://unsplash.com/photos/d3aMKpVIjr8
 - `fog.jpg` — Timothy Abraham, https://unsplash.com/photos/w6F1zapeREw
+
+`../whatsnew/snow-outline.png` is the outline of the trees in `snow.jpg`, for the
+picture of the Photo clock in What's new.

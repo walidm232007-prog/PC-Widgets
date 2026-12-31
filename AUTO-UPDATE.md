@@ -164,3 +164,21 @@ installer once, over the top; from 1.1.0 on, updates come by themselves.
   Windows runner in under four minutes: every build check, the real update
   from 1.0.2 to 1.0.3, and the update file signed with the repository's
   secret and verified against the key built into the app.
+
+## What's new
+
+Added for 1.2.1: an update installs itself, usually at sign-in, so nothing
+used to say that anything had changed. Now `widgets/releases.py` holds what
+each release brought, and `widgets/ui/whatsnew.py` shows it.
+
+- It opens by itself once, a moment after the first start of a newer version,
+  however that version was installed. At sign-in it doesn't take the keyboard,
+  and it waits while a full-screen app is in front.
+- It covers every release since the last one told about, so skipping a version
+  doesn't skip its news. The record is `told` in `updates/state.json`; a copy
+  with none is told about everything after 1.1.1.
+- A fresh install gets the welcome instead, and a copy run from a checkout
+  never opens it by itself. **Settings › Updates › What's new** opens it any
+  time.
+- The same entry heads the release's page on GitHub. The self test and the
+  release workflow both fail when `VERSION` has no entry.

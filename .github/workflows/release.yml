@@ -72,6 +72,10 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") {
             throw "tag $env:GITHUB_REF_NAME doesn't match widgets/version.py ($v)"
           }
+          # What's new for this version: the app shows it after the update, and
+          # it heads the release's page. No entry, no release.
+          python -m widgets.releases $v
+          if ($LASTEXITCODE -ne 0) { throw "widgets/releases.py has no entry for $v" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build and test
@@ -112,7 +116,10 @@ jobs:
           $v = $env:VERSION
           $setup = "build/PC-Widgets-Setup-$v.exe"
           $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          python -m widgets.releases $v --out build/notes.md
+          if ($LASTEXITCODE -ne 0) { throw "no release notes for $v" }
           $notes = @"
+
           **Download PC-Widgets-Setup-$v.exe below and run it.** Windows 10 or 11, 64-bit. No admin needed, and nothing else to install.
 
           The installer isn't signed yet, so the first time Windows may say "Windows protected your PC": click **More info**, then **Run anyway**.
@@ -121,4 +128,5 @@ jobs:
 
           SHA-256: ``$hash``
           "@
-          gh release create $env:GITHUB_REF_NAME $setup build/update.json --title "PC Widgets $v" --notes $notes
+          Add-Content -Path build/notes.md -Encoding utf8 -Value $notes
+          gh release create $env:GITHUB_REF_NAME $setup build/update.json --title "PC Widgets $v" --notes-file build/notes.md

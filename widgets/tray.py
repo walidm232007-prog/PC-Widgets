@@ -99,6 +99,7 @@ class WidgetTray(QSystemTrayIcon):
         self._shelf_key = False          # is Ctrl+Alt+S ours at the moment
         self._window = None
         self._welcome = None             # the first-run welcome while it's open
+        self._news = None                # What's new while it's open
         self._menu: QMenu | None = None
         self.updater = None              # widgets/core/updater.Updater (watch_updates)
         self._tip_kind = None            # what clicking the last balloon does
@@ -410,6 +411,36 @@ class WidgetTray(QSystemTrayIcon):
         QCoreApplication.instance().quit()
 
     # -- updates ------------------------------------------------------------ #
+    def tell_news(self, quiet: bool) -> None:
+        """Just after a start: if this copy is newer than what it last told
+        about, open What's new, once. ``quiet`` leaves the keyboard where it
+        is, for a start at sign-in. Behind a full-screen app it waits."""
+        u = self.updater
+        found = u.news(fresh=self.board.state.setup == "pending") if u is not None else []
+        if not found:
+            return
+        if winapi.foreground_is_fullscreen():
+            QTimer.singleShot(30_000, lambda: self.tell_news(True))
+            return
+        self.show_news(found, quiet)
+        u.news_told()
+
+    def show_news(self, found=None, quiet: bool = False) -> None:
+        """What's new: ``found``, or from Settings this release's series."""
+        from . import releases
+        from .ui.whatsnew import WhatsNew
+        from .version import VERSION
+        if self._news is None:
+            version = self.updater.current if self.updater is not None else VERSION
+            self._news = WhatsNew(self.board, found or releases.lately(version), version, quiet)
+            self._news.closed.connect(self._news_closed)
+        self._news.open()
+
+    def _news_closed(self) -> None:
+        if self._news is not None:
+            self._news.deleteLater()
+            self._news = None
+
     def watch_updates(self, updater) -> None:
         """Keep the updater (widgets/core/updater.py) for Settings, and say
         once, here, when an update has downloaded."""

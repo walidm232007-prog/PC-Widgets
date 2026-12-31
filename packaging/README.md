@@ -113,7 +113,10 @@ machine's Inno Setup when that is 6.7 or newer, and otherwise installs 6.7.3
 from Inno Setup's GitHub release, checked against the SHA-256 that winget's
 manifest lists for it.
 
-1. Raise `VERSION` in `widgets/version.py` and commit it to `main`.
+1. Raise `VERSION` in `widgets/version.py`, write what's new in
+   `widgets/releases.py`, and commit both to `main`. The app shows that entry
+   once after the update, and it heads the release's page on GitHub; without
+   one the build fails.
 2. **Actions → Release → Run workflow** on `main`. That builds and tests
    everything, `--installer` included, and keeps the installer as an artifact
    for a week, to try before anyone else gets it.
